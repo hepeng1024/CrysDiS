@@ -7,3 +7,7 @@ scipy>=1.13
 pymatgen>=2024.0
 periodictable>=2.0
 platformdirs
+abtem==1.0.11
+ase
+dask!=2025.12.*,!=2026.1.0,!=2026.1.1,>=2022.12.1
+threadpoolctl

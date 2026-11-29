@@ -7,8 +7,6 @@ ENV HOST=0.0.0.0
 
 WORKDIR /app
 
-ARG CRYSDIS_ABTEM=0
-
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libgomp1 \
     && rm -rf /var/lib/apt/lists/*
@@ -19,7 +17,7 @@ COPY CrysDiS.py CrysDiS_animation.py CrysDiS_markers.py CrysDiS_views.py CrysDiS
 COPY custom_crystals_local.json ./
 
 RUN pip install --no-cache-dir --upgrade pip \
-    && if [ "$CRYSDIS_ABTEM" = "1" ]; then pip install --no-cache-dir '.[abtem]'; else pip install --no-cache-dir .; fi
+    && pip install --no-cache-dir .
 
 RUN mkdir -p data outputs
 

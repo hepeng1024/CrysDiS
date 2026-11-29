@@ -14,19 +14,23 @@ dependencies = [
     "pymatgen>=2024.0",
     "periodictable>=2.0",
     "platformdirs",
+    "abtem==1.0.11",
+    "ase",
+    "dask!=2025.12.*,!=2026.1.0,!=2026.1.1,>=2022.12.1",
+    "threadpoolctl",
 ]
 
 [project.optional-dependencies]
-abtem = [
-    "abtem==1.0.11",
-]
+# Keep older `pip install .[abtem]` commands working; abTEM is now standard.
+abtem = []
 
 desktop = [
     "pywebview",
 ]
 
 package = [
-    "pyinstaller",
+    "pyinstaller>=6.20",
+    "pyinstaller-hooks-contrib>=2026.5",
     "pywebview",
 ]
 

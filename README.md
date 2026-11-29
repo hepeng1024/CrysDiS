@@ -88,15 +88,15 @@ If macOS blocks the app because it is unsigned, right-click `CrysDiS.app`, choos
 
 ## Quick Use
 
-### Dynamical SAED (Optional abTEM Workspace)
+### Dynamical SAED (abTEM Workspace)
 
 The **Dynamic** toolbar button opens a separate Dynamical SAED experiment workspace. The existing crystal/combo panels are preserved; the back arrow returns to them. This workspace uses abTEM's own **Bloch-wave** and **multislice** implementations, not the kinematic panel calculations. New experiments default to **Multislice**; saved projects retain their chosen method.
 
-Install and launch from the project directory in the dedicated environment:
+abTEM is included in the standard requirements. Install and launch from the project directory:
 
 ```bash
-conda activate crysdis-abtem
-python -m pip install -e ".[abtem]"
+conda activate crysdis
+python -m pip install -e .
 python CrysDiS.py
 ```
 
@@ -130,9 +130,9 @@ This initial workspace is CPU-only. Check convergence by repeating calculations 
 
 **Compute limits** permits up to **16 CPU workers** and a **10240 MB memory budget**; defaults remain 2 workers and 1024 MB. More workers can accelerate parallel tasks but can also increase memory use and overhead. The memory budget is a preflight allowance, not an allocation or a speed control; keep it below available RAM and leave room for the application and operating system.
 
-The multislice preparation safety cap is **1,000,000 atomic sites**, checked before orthogonal-cell expansion and before allocating the repeated slab (including the portion subsequently cut away). This is not an abTEM physics limit. Raising the cap does not change smaller calculations; larger specimens can take substantially more time and memory. The independent memory, grid and slice checks remain in effect. The specimen view includes every prepared site plus display-only boundary copies, without atom subsampling. Large views use GPU-instanced analytical sphere surfaces and compact coordinate buffers to reduce rendering cost while preserving depth, colors and occupancy sectors. Rendering a very large specimen still depends on browser/GPU capacity. Older saved projects with sampled previews must be prepared again to display the complete specimen.
+The multislice preparation safety cap is **10,000,000 atomic sites**, checked before orthogonal-cell expansion and before allocating the repeated slab (including the portion subsequently cut away). This is not an abTEM physics limit or a guarantee that a specimen will fit in RAM. Raising the cap does not change smaller calculations; larger specimens can take substantially more time and memory. The independent memory, grid and slice checks remain in effect. The memory estimate does not account for every atom array, Python object or browser buffer. Ten-million-site previews can exhaust RAM or freeze a browser; increase specimen size gradually. The specimen view includes every prepared site plus display-only boundary copies, without atom subsampling. Large views use GPU-instanced analytical sphere surfaces and compact coordinate buffers to reduce rendering cost while preserving depth, colors and occupancy sectors. Rendering a very large specimen still depends on browser/GPU capacity. The 256 MiB uncompressed project-import limit is unchanged, so very large saved results may not be reopenable; prefer raw numerical exports for such jobs. Older saved projects with sampled previews must be prepared again to display the complete specimen.
 
-abTEM remains optional for the ordinary viewer. For an abTEM-enabled desktop build, install `.[package,abtem]` before packaging; the packaging scripts include abTEM/ASE data and version metadata when abTEM is installed. The existing macOS CI build still installs `.[package]` unless its installation step is changed. The new frozen-worker path is implemented, but abTEM-enabled native builds still require testing on each target OS. For Docker/Render, enable the extra with `docker build --build-arg CRYSDIS_ABTEM=1 -t crysdis-abtem .`, or use `python -m pip install '.[abtem]'` in a source-based deployment. Standard images omit this heavy optional dependency.
+Standard installs and Docker images now include abTEM 1.0.11, ASE, Dask and threadpoolctl. For desktop builds, install `.[package]` before packaging; this also installs PyInstaller, its maintained hooks and pywebview. PyInstaller follows imports in the build environment, not `requirements.txt` directly. Both packaging scripts require abTEM and include its parameter tables, configuration, source files and version metadata. The macOS workflow tests small Bloch-wave and multislice calculations inside the packaged executable before publishing the artifact. Native UI and download-dialog behavior still require testing on each target OS. Docker/Render no longer needs `CRYSDIS_ABTEM=1`; standard builds include the larger dependency set, and cloud calculations must fit the server's actual CPU/RAM. The old `.[abtem]` installation spelling is retained as a compatibility alias.
 
 Reference: [abTEM documentation](https://abtem.github.io/doc/intro.html).
 

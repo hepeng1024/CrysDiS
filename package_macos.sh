@@ -3,11 +3,14 @@ set -euo pipefail
 
 APP_NAME="CrysDiS"
 
-PACKAGE_DATA_ARGS=(--collect-data pymatgen --collect-data periodictable)
-if python -c 'import importlib.util, sys; sys.exit(importlib.util.find_spec("abtem") is None)'; then
-  PACKAGE_DATA_ARGS+=(--collect-all abtem --collect-data ase --collect-data dask
-                     --copy-metadata abtem --copy-metadata ase --copy-metadata numpy)
-fi
+cd "$(dirname "$0")"
+
+# Fail before removing an old build if this environment cannot run the new app.
+python -c 'import abtem, ase, dask, threadpoolctl, PyInstaller, webview'
+PACKAGE_DATA_ARGS=(--collect-all nicegui --collect-data pymatgen --collect-data periodictable
+                   --collect-all abtem --collect-data ase --collect-data dask
+                   --copy-metadata abtem --copy-metadata ase --copy-metadata numpy
+                   --hidden-import scipy._external.array_api_compat.numpy.fft)
 
 rm -rf build dist "${APP_NAME}.spec"
 
