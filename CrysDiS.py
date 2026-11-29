@@ -26,7 +26,13 @@ from functools import lru_cache
 from html import escape
 from itertools import product
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--abtem-worker"]:
+    from CrysDiS_abtem_backend import worker_main
+    worker_main(sys.argv[2])
+    raise SystemExit
 
 import numpy as np
 from nicegui import app, core, native, ui
@@ -720,6 +726,28 @@ class PanelDiffractionSettings:
     max_hkl: int | None = None
     spot_opacity: float = 1.0
     spot_scale: float = 1.0
+    simulation_method: str | None = None
+    voltage_kv: float | None = None
+    thickness_nm: float | None = None
+    camera_length_mm: float | None = None
+    intensity_threshold: float | None = None
+    compression: float | None = None
+    size_scaling: float | None = None
+    uniform_brightness: bool | None = None
+    show_direct_beam: bool = True
+
+
+# None means a live global value, also preserving the behavior of older saved views.
+DIFFRACTION_PARAMETERS = {
+    "simulation_method": ("current_simulation_method", "simulation_method_input"),
+    "voltage_kv": ("current_voltage_kv", "voltage_input"),
+    "thickness_nm": ("current_thickness_nm", "thickness_input"),
+    "camera_length_mm": ("current_camera_length_mm", "camera_length_input"),
+    "intensity_threshold": ("current_spot_intensity_threshold", "spot_threshold_input"),
+    "compression": ("current_intensity_compression_factor", "intensity_compression_input"),
+    "size_scaling": ("current_spot_size_scaling_effect", "spot_size_scaling_input"),
+    "uniform_brightness": ("uniform_spot_brightness", "uniform_spot_brightness_input"),
+}
 
 
 @dataclass
@@ -1495,6 +1523,22 @@ def make_model(definition: CrystalDefinition) -> CrystalModel:
 def validate_display_settings(settings: PanelDisplaySettings) -> None:
     validate_markers(settings.markers)
     diffraction = settings.diffraction
+    if diffraction.simulation_method is not None and diffraction.simulation_method not in SIMULATION_METHODS:
+        raise ValueError("Unknown diffraction simulation method.")
+    for name, label, low, high in (
+        ("voltage_kv", "Voltage", 1, math.inf), ("thickness_nm", "Thickness", .05, math.inf),
+        ("camera_length_mm", "Camera length", 1, math.inf),
+        ("intensity_threshold", "Spot intensity threshold", MIN_SPOT_INTENSITY_THRESHOLD, 1),
+        ("compression", "Compression factor", 0, 200), ("size_scaling", "Spot size scaling effect", 0, 1),
+    ):
+        value = getattr(diffraction, name)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                  or not math.isfinite(value) or not low <= value <= high):
+            raise ValueError(f"{label} must be a finite number between {low:g} and {high:g}.")
+    if diffraction.uniform_brightness is not None and type(diffraction.uniform_brightness) is not bool:
+        raise ValueError("Uniform spot brightness must be checked or unchecked.")
+    if type(diffraction.show_direct_beam) is not bool:
+        raise ValueError("Show direct beam must be checked or unchecked.")
     if diffraction.max_hkl is not None and (
             isinstance(diffraction.max_hkl, bool) or not isinstance(diffraction.max_hkl, (int, float))
             or not math.isfinite(diffraction.max_hkl) or not 1 <= diffraction.max_hkl <= 30
@@ -2291,7 +2335,11 @@ function applyOccupancySectors(mesh, sectors) {
         shader.vertexShader = 'varying vec2 crysdisSectorPosition;\n' + shader.vertexShader;
         shader.vertexShader = shader.vertexShader.replace('#include <project_vertex>', `
             #include <project_vertex>
-            vec4 sectorCenter = projectionMatrix * modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+            vec4 sectorLocalCenter = vec4(0.0, 0.0, 0.0, 1.0);
+            #ifdef USE_INSTANCING
+                sectorLocalCenter = instanceMatrix * sectorLocalCenter;
+            #endif
+            vec4 sectorCenter = projectionMatrix * modelViewMatrix * sectorLocalCenter;
             crysdisSectorPosition = (gl_Position.xy - sectorCenter.xy * gl_Position.w / sectorCenter.w)
                 / vec2(projectionMatrix[0][0], projectionMatrix[1][1]);
         `);
@@ -2318,7 +2366,7 @@ function applyOccupancySectors(mesh, sectors) {
                 crysdisSectorColor(crysdisSectorPosition + sectorDx + sectorDy));
         `);
     };
-    material.customProgramCacheKey = () => 'crysdis-sectors-v1-' + count;
+    material.customProgramCacheKey = () => 'crysdis-sectors-v2-' + count;
     material.needsUpdate = true;
     mesh.userData.crysdisSectors = sectors;
 }
@@ -3298,6 +3346,33 @@ def color_for_site(site: AtomicSite | DisplayAtom, element_colors: dict[str, str
     if re.match(r"^#[0-9a-fA-F]{6}$", color):
         return color
     return color_for_element(site.element)
+
+
+def dynamical_source(definition: CrystalDefinition, element_colors: dict[str, str] | None = None) -> dict:
+    return {"name": definition.name, "definition": definition.to_dict(),
+            "cell_angstrom": (lattice_matrix(definition) * 10).tolist(),
+            "sites": [{"symbol": site.element.strip().capitalize(),
+                       "fractional": site.fractional.tolist(), "occupancy": site.occupancy,
+                       "label": site.label, "color": color_for_site(site, element_colors)}
+                      for site in expanded_sites(definition) if site.occupancy > 0]}
+
+
+def dynamical_preview_colors(preview: dict, source: dict, element_colors: dict[str, str]) -> list[str]:
+    sites = source.get("sites", [])
+    indices = preview.get("source_indices")
+    # Older projects have no source indices/colors; recover unambiguous site colors.
+    legacy_colors: dict[str, set[str]] = {}
+    for site in source.get("definition", {}).get("sites", []):
+        color = normalized_hex_color(str(site.get("color", "")))
+        if color:
+            legacy_colors.setdefault(str(site.get("element", "")), set()).add(color)
+    result = []
+    for i, symbol in enumerate(preview["symbols"]):
+        color = sites[indices[i]].get("color", "") if indices is not None else ""
+        if not color and len(legacy_colors.get(symbol, set())) == 1:
+            color = next(iter(legacy_colors[symbol]))
+        result.append(color_for_site(AtomicSite(symbol, 0, 0, 0, color=color), element_colors))
+    return result
 
 
 def relevant_element_colors(model: CrystalModel, colors: dict[str, str]) -> dict[str, str]:
@@ -4464,6 +4539,9 @@ class PanelController:
             self.atom_fractional = ui.label("").classes("atom-coordinate-value")
             ui.label("Cartesian (nm)").classes("atom-coordinate-caption")
             self.atom_cartesian = ui.label("").classes("atom-coordinate-value")
+            with ui.column().classes("gap-0 full-width") as self.atom_occupancy_info:
+                ui.label("Site occupancies").classes("atom-coordinate-caption")
+                self.atom_occupancies = ui.label("").classes("atom-coordinate-value whitespace-pre-line")
         self.atom_inspector.set_visibility(False)
 
     def set_view_split(self, value: float) -> None:
@@ -4479,7 +4557,6 @@ class PanelController:
             return
         if getattr(event, "click_type", "click") == "dblclick":
             self.reset_scene_view()
-            return
         atom = self.atom_at_click(event)
         if atom is None:
             self.hide_atom_inspector()
@@ -4492,6 +4569,14 @@ class PanelController:
         self.atom_title.set_text(title)
         self.atom_fractional.set_text(point_text(fractional))
         self.atom_cartesian.set_text(point_text(cartesian))
+        amounts: dict[str, float] = {}
+        for element, amount, _color in atom.components:
+            amounts[element] = amounts.get(element, 0.0) + amount
+        if not amounts:
+            amounts[atom.element] = atom.occupancy
+        self.atom_occupancies.set_text("\n".join(f"{element}: {amount:.8g} ({amount * 100:.6g}%)"
+                                               for element, amount in amounts.items()))
+        self.atom_occupancy_info.set_visibility(len(amounts) > 1 or any(amount != 1 for amount in amounts.values()))
         self.atom_inspector.set_visibility(True)
 
     def reset_scene_view(self) -> None:
@@ -5619,7 +5704,7 @@ class PanelController:
         settings = display_annotations(self.state.display_settings)
         background = self.state.display_settings.backgrounds.diffraction
         shapes, annotations = (
-            diffraction_scale_bar_items(limit, self.simulator.current_reciprocal_units_per_plot_unit(), settings)
+            diffraction_scale_bar_items(limit, self.simulator.reciprocal_units_for_state(self.state), settings)
             if self.annotation_visible("scale")
             else ([], [])
         )
@@ -5665,7 +5750,7 @@ class PanelController:
                     "y": 0,
                     "xref": "x",
                     "yref": "y",
-                    "text": "No reflections in Ewald condition",
+                    "text": "No visible reflections",
                     "showarrow": False,
                     "font": {"color": contrast_text_color(background), "size": 12},
                 }
@@ -6037,6 +6122,7 @@ class ComboPanelController:
         for source in reversed(sources):
             model = self.simulator.model_for(source.crystal_name)
             spots = self.simulator.diffraction_spots_for_state(source, model)
+            spots = self.simulator.combo_detector_spots(spots, source)
             if not len(spots):
                 continue
             intensity = spots[:, 2]
@@ -6848,8 +6934,8 @@ class DisplaySettingsDialog:
         self.draft = simulator.display_settings_draft(panel_id)
         state = simulator.panel_state_by_id(panel_id) if panel_id is not None else None
         if state is not None and not state.display_inheritance_configured:
-            # Keep theme backgrounds linked initially; preserve local/saved-view overrides.
-            self.draft.inherited.intersection_update({"backgrounds"})
+            # Keep backgrounds and diffraction linked initially; preserve saved local overrides.
+            self.draft.inherited.intersection_update({"backgrounds", "diffraction"})
         self.loading = True
         self.busy = False
         self.preview: PanelController | None = None
@@ -7002,11 +7088,40 @@ class DisplaySettingsDialog:
             self.section_controls["cells"] = [*self.cells, self.extend]
         with ui.expansion("Diffraction patterns", icon="scatter_plot").classes("full-width"):
             self.inheritance_control("diffraction", "Use global diffraction settings")
+            with ui.grid(columns=2).classes("full-width gap-3 diffraction-settings-grid"):
+                self.diffraction_parameters = {
+                    "simulation_method": ui.select(list(SIMULATION_METHODS), label="Simulation method").props("outlined dense"),
+                    "camera_length_mm": ui.number("Camera length", min=1, step=10, suffix="mm").props("outlined dense"),
+                    "voltage_kv": ui.number("Voltage", min=1, step=10, suffix="kV").props("outlined dense"),
+                    "thickness_nm": ui.number("Thickness", min=.05, step=1, suffix="nm").props("outlined dense"),
+                    "intensity_threshold": ui.input("Spot intensity threshold").props("outlined dense"),
+                    "compression": ui.number("Compression factor", min=0, max=200, step=1).props("outlined dense"),
+                    "size_scaling": ui.number("Spot size scaling effect", min=0, max=1, step=.01).props("outlined dense"),
+                }
+            self.diffraction_parameters["uniform_brightness"] = ui.checkbox("Uniform spot brightness").props("dense")
+            self.diffraction_parameters["simulation_method"].on_value_change(self.refresh_enabled)
+            self.diffraction_direct_beam = ui.checkbox("Show direct beam (000)", value=True).props("dense")
+            for name, help_text in {
+                "simulation_method": "Pymatgen uses the nearest integer zone axis; Ewald sphere uses the continuous view and specimen thickness.",
+                "camera_length_mm": "Longer camera lengths spread the pattern. Combo overlays use the global detector geometry for all sources.",
+                "voltage_kv": "Electron accelerating voltage; controls wavelength and diffraction geometry.",
+                "thickness_nm": "Specimen thickness; affects Ewald-sphere intensities, not the Pymatgen method.",
+                "intensity_threshold": "Minimum compressed relative intensity, from 1e-10 to 1. Scientific notation is accepted.",
+                "compression": "Enhances weak relative intensities before threshold filtering, including in uniform-brightness mode. Range: 0 to 200; 0 leaves normalized intensities unchanged. Does not change the scattering calculation.",
+                "size_scaling": "How strongly spot sizes vary with compressed intensity. Zero gives equal sizes; one gives full variation.",
+                "uniform_brightness": "Equal brightness for visible spots. Compression, threshold, and size scaling remain active.",
+            }.items():
+                with self.diffraction_parameters[name]:
+                    ui.tooltip(help_text).props('anchor="bottom left" self="top left" :offset="[0, 8]" delay=300').classes("advanced-tooltip")
+            with self.diffraction_direct_beam:
+                ui.tooltip("Hide or show the central beam without changing reflection intensities or their normalization.").props(
+                    'anchor="bottom left" self="top left" :offset="[0, 8]" delay=300').classes("advanced-tooltip")
+            self.section_controls["diffraction"].extend([*self.diffraction_parameters.values(), self.diffraction_direct_beam])
             self.diffraction_max_global = None
             if state is not None:
                 self.diffraction_max_global = ui.checkbox("Use global maximum hkl", on_change=lambda _: self.refresh_enabled())
                 self.section_controls["diffraction"].append(self.diffraction_max_global)
-            with ui.grid(columns=2).classes("full-width gap-3"):
+            with ui.grid(columns=2).classes("full-width gap-3 diffraction-settings-grid"):
                 self.diffraction_max_hkl = ui.number("Maximum hkl", min=1, max=30, step=1).props("outlined dense")
                 self.diffraction_max_hkl.tooltip("Maximum reflection order; the global value is shared with Advanced settings.")
                 self.diffraction_spot_scale = ui.number("Spot size", value=100, min=10, max=300, step=10, suffix="%").props("outlined dense")
@@ -7236,7 +7351,7 @@ class DisplaySettingsDialog:
         source = self.simulator.controller_by_panel_id(self.panel_id)
         if source is None:
             return
-        self.preview = export_snapshot(sys.modules[__name__], source, self.simulator.current_simulation_method())
+        self.preview = export_snapshot(sys.modules[__name__], source)
         preview = self.preview
         # Reuse the frozen renderer, never a controller registered with the live app.
         preview.simulator.auto_sync_view = lambda: False
@@ -7307,6 +7422,8 @@ class DisplaySettingsDialog:
         if getattr(event, "click_type", "click") == "dblclick":
             if event.button == 0:
                 self.reset_preview_view()
+                # Preserve the preview's own reset pose while showing the clicked site's details.
+                self.preview.inspect_atom(SimpleNamespace(button=0, hits=event.hits, click_type="click"))
             return
         atom = self.preview.atom_at_click(event)
         if atom is not None and self.marker_editor is not None and self.marker_editor.pick_from_scene(atom, self.preview.current_model):
@@ -7589,6 +7706,10 @@ class DisplaySettingsDialog:
             self.background_auto_text.value = settings.backgrounds.automatic_text
         elif section == "diffraction":
             diffraction = settings.diffraction
+            for name, control in self.diffraction_parameters.items():
+                value = self.simulator.diffraction_parameter(name, diffraction)
+                control.value = f"{value:g}" if name == "intensity_threshold" else value
+            self.diffraction_direct_beam.value = diffraction.show_direct_beam
             self.diffraction_max_hkl.value = (self.simulator.current_max_hkl() if diffraction.max_hkl is None else diffraction.max_hkl)
             if self.diffraction_max_global is not None:
                 self.diffraction_max_global.value = diffraction.max_hkl is None
@@ -7616,6 +7737,8 @@ class DisplaySettingsDialog:
         self.diffraction_color.set_enabled("diffraction" not in self.draft.inherited and not use_default)
         self.diffraction_max_hkl.set_enabled("diffraction" not in self.draft.inherited and not (
             self.diffraction_max_global is not None and self.diffraction_max_global.value))
+        self.diffraction_parameters["thickness_nm"].set_enabled("diffraction" not in self.draft.inherited and
+            self.diffraction_parameters["simulation_method"].value == SIMULATION_METHOD_EWALD)
         for widgets in self.palette_widgets.values():
             for widget, allowed in widgets:
                 widget.set_enabled(allowed and "colors" not in self.draft.inherited)
@@ -7715,6 +7838,10 @@ class DisplaySettingsDialog:
                 max_hkl=None if follow_max else self.diffraction_max_hkl.value,
                 spot_opacity=float(self.diffraction_spot_opacity.value) / 100,
                 spot_scale=float(self.diffraction_spot_scale.value) / 100)
+            for name, control in self.diffraction_parameters.items():
+                value = control.value
+                setattr(settings.diffraction, name, value if name in {"simulation_method", "uniform_brightness"} else float(value))
+            settings.diffraction.show_direct_beam = bool(self.diffraction_direct_beam.value)
             use_default = self.crystal_default is not None and self.crystal_default.value
             if self.crystal_default is None and self.draft.diffraction_color is None:
                 state = self.simulator.panel_state_by_id(self.panel_id)
@@ -7859,47 +7986,48 @@ class SimulatorApp:
         self.add_styles()
         self.theme_style = ui.html("", sanitize=False).style("display:none")
         self.apply_interface_theme()
-        with ui.header().classes("app-header items-center"):
+        with ui.header().classes("app-header items-center") as self.viewer_header:
             ui.label("CrysDiS").classes("app-title")
-            ui.button("Intro", icon="help_outline", on_click=self.open_intro_dialog).props("flat dense").classes("intro-button")
+            ui.button("Intro", icon="help_outline", on_click=self.open_intro_dialog).props("flat dense").classes("intro-button").tooltip("Introduction and usage guide")
+            ui.button("Dynamic", icon="science", on_click=self.open_dynamical_saed).props("flat dense").tooltip("Dynamical SAED simulations with abTEM")
             ui.space()
             self.show_zone_axis_input = ui.checkbox(
                 "Current zone",
                 value=False,
                 on_change=lambda _: self.on_annotation_visibility_changed("zone"),
-            ).classes("top-checkbox")
+            ).classes("top-checkbox").tooltip("Show the current zone-axis annotation")
             self.show_indices_input = ui.checkbox(
                 "Spot indices",
                 value=False,
                 on_change=lambda _: self.on_annotation_visibility_changed("indices"),
-            ).classes("top-checkbox")
+            ).classes("top-checkbox").tooltip("Show diffraction spot indices")
             self.show_crystal_annotations_input = ui.checkbox(
                 "Crystal annotations",
                 value=True,
                 on_change=lambda _: self.on_annotation_visibility_changed("crystal"),
-            ).classes("top-checkbox")
+            ).classes("top-checkbox").tooltip("Show vector, plane and marker labels")
             self.show_scale_bar_input = ui.checkbox(
                 "Scale bar",
                 value=True,
                 on_change=lambda _: self.on_scale_bar_changed(),
-            ).classes("top-checkbox")
-            ui.button("Advanced", icon="tune", on_click=lambda: self.advanced_dialog.open()).props("flat dense")
-            ui.button("Crystal list", icon="format_list_bulleted", on_click=self.open_crystal_list).props("flat dense")
-            ui.button("Batch", icon="folder_zip", on_click=self.open_batch_download).props("flat dense").tooltip("Batch download")
-            ui.button("Load CIF", icon="upload_file", on_click=lambda: self.cif_dialog.open()).props("flat dense")
+            ).classes("top-checkbox").tooltip("Show enabled real-space and reciprocal-space scale bars")
+            ui.button("Advanced", icon="tune", on_click=lambda: self.advanced_dialog.open()).props("flat dense").tooltip("Simulation parameters, global display settings and theme")
+            ui.button("Crys list", icon="format_list_bulleted", on_click=self.open_crystal_list).props("flat dense").tooltip("Manage crystals and saved display settings")
+            ui.button("Batch", icon="folder_zip", on_click=self.open_batch_download).props("flat dense").tooltip("Download images from multiple panels")
+            ui.button("Load CIF", icon="upload_file", on_click=lambda: self.cif_dialog.open()).props("flat dense").tooltip("Import a CIF structure into a new panel")
             ui.button(
-                "New crystal",
+                "New crys",
                 icon="add_box",
                 on_click=lambda: self.builder.open(mode="new"),
-            ).props("flat dense")
+            ).props("flat dense").tooltip("Build a new crystal structure")
             self.add_combo_button = ui.button(
                 "Combo panel",
                 icon="join_inner",
                 on_click=self.add_combo_panel,
-            ).props("flat dense")
-            ui.button("Add panel", icon="splitscreen", on_click=self.add_panel).props("unelevated dense")
+            ).props("flat dense").tooltip("Combine crystals and optionally bind their motion")
+            ui.button("Add panel", icon="splitscreen", on_click=self.add_panel).props("unelevated dense").tooltip("Open another crystal and diffraction panel")
 
-        with ui.element("main").classes("app-shell"):
+        with ui.element("main").classes("app-shell") as self.viewer_shell:
             self.panels_container = ui.element("div").classes("panel-grid")
 
         self.builder = CrystalBuilder(self)
@@ -7910,6 +8038,18 @@ class SimulatorApp:
         self.update_add_combo_button()
         self.build_panels()
         ui.timer(0.5, self.prewarm_builtin_zone_axis_cache, once=True, immediate=False)
+
+    def open_dynamical_saed(self) -> None:
+        from CrysDiS_abtem import DynamicalWorkspace
+
+        if not hasattr(self, "dynamical_workspace"):
+            # The workspace is a sibling of the viewer, never a child of its hidden header.
+            with self.viewer_shell.parent_slot:
+                self.dynamical_workspace = DynamicalWorkspace(
+                    self, lambda definition: dynamical_source(definition, self.element_colors),
+                    preview_colors=lambda preview, source: dynamical_preview_colors(preview, source, self.element_colors),
+                    sector_colors=occupancy_sectors, sector_script=THREE_OCCUPANCY_SCRIPT)
+        self.dynamical_workspace.show()
 
     def apply_interface_theme(self) -> None:
         if self.dark_mode is not None:
@@ -7985,7 +8125,7 @@ Both builder Save buttons and **Export as CIF** check the sum of occupancies at 
 - `Current zone` prints the current or nearest zone axis on the diffraction panel.
 - Diffraction spot colors default to the panel crystal color and can be reassigned per panel. Combo panels keep each source pattern in its own panel color so overlapping phases can be distinguished.
 - `Advanced` contains simulation method, voltage, thickness, max hkl, camera length, intensity threshold, spot scaling, intensity compression, auto sync, snap-back view, and hexagonal four-index labeling.
-- `Uniform spot brightness` in Advanced gives every surviving reflection the same brightness. The threshold still uses compressed relative intensities, and the `Compression factor` remains adjustable from 10 to 200 in either brightness mode. Switching brightness modes does not change which spots pass the threshold. Spot sizes remain independently intensity-scaled; set `Spot size scaling effect` to zero for equal-sized spots. This setting also applies to combo patterns, image previews, and exports.
+- `Uniform spot brightness` in Advanced gives every surviving reflection the same brightness. The threshold still uses compressed relative intensities, and the `Compression factor` remains adjustable from 0 to 200 in either brightness mode. Zero disables compression, leaving normalized intensities unchanged; 1 still enhances weak spots. Switching brightness modes does not change which spots pass the threshold. Spot sizes remain independently intensity-scaled; set `Spot size scaling effect` to zero for equal-sized spots. This setting also applies to combo patterns, image previews, and exports.
 - `Spot intensity threshold` accepts scientific notation down to `1e-10`; its default is `1e-4`. This is a visibility cutoff after compression, not a test of whether a reflection is symmetry-forbidden. The Ewald method's separate raw-intensity cutoff is unchanged. Hover over the Advanced controls for help.
 - Diffraction hover labels show relative intensities below `0.01` in scientific notation, such as `1e-5` or `1.235e-5`. Larger values retain four decimal places; exact zero is shown as `0`. This formatting does not change the calculated intensity.
 
@@ -7996,7 +8136,7 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
 ### Display controls
 - `Scale bar` toggles scale bars in both crystal and diffraction panels.
 - `Crystal annotations` toggles vector and plane labels in the 3D crystal view.
-- Open the panel's gear icon for display settings. `Diffraction patterns` controls maximum hkl, spot size, opacity, and diffraction color; `Vector/Plane colors` controls vector and plane palettes and styling.
+- Open the panel's gear icon for display settings. `Diffraction patterns` controls simulation method, camera length, voltage, thickness, maximum hkl, intensity threshold/compression, spot size scaling, uniform brightness, direct-beam visibility, spot size/opacity, and diffraction color. It follows global settings by default; uncheck `Use global diffraction settings` for local edits. `Vector/Plane colors` controls vector and plane palettes and styling.
 - `Global display settings` in Advanced sets section defaults. Panel sections can opt into these with their `Use global` checkboxes. `Use global maximum hkl` keeps following Advanced's `Max hkl`, even when other panel settings are local; uncheck it for a panel-specific limit.
                 """
             ).classes("intro-text")
@@ -8056,7 +8196,7 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
                     with ui.element("div").classes("advanced-slider-field") as compression_field:
                         ui.label("Compression factor").classes("advanced-slider-label")
                         self.intensity_compression_input = ui.slider(
-                            min=10.0,
+                            min=0.0,
                             max=200.0,
                             step=1.0,
                             value=DEFAULT_INTENSITY_COMPRESSION_FACTOR,
@@ -8112,7 +8252,7 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
                 (self.uniform_spot_brightness_input,
                  "Draw all spots above the threshold at equal brightness. Compression still affects the cutoff, and spot size scaling remains independent."),
                 (compression_field,
-                 "Enhances weak relative intensities before applying the threshold. Higher values can reveal weaker spots. Range: 10 to 200; also active with uniform brightness."),
+                 "Enhances weak relative intensities before applying the threshold. Range: 0 to 200; 0 disables compression. Display/filtering only; does not change the scattering calculation."),
                 (size_scaling_field,
                  "Controls how strongly spot size varies with compressed intensity. Zero gives equal-sized spots; one gives the full size variation. Does not change which spots pass the threshold."),
                 (self.snap_back_input,
@@ -8228,7 +8368,15 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         try:
             draft = self.validated_display_settings_draft(panel_id, draft)
             max_hkl = self.current_max_hkl()
+            global_parameters = {name: self.diffraction_parameter(name) for name in DIFFRACTION_PARAMETERS}
+            changed_parameters = set()
             if panel_id is None and theme is None:
+                for name in DIFFRACTION_PARAMETERS:
+                    value = self.diffraction_parameter(name, draft.display.diffraction)
+                    if value != global_parameters[name]:
+                        changed_parameters.add(name)
+                    global_parameters[name] = value
+                    setattr(draft.display.diffraction, name, None)
                 max_hkl = draft.display.diffraction.max_hkl or max_hkl
                 # Advanced owns the global limit; inherited panels retain the live sentinel.
                 draft.display.diffraction.max_hkl = None
@@ -8281,6 +8429,7 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
                                    self.plane_palette(state.panel_id) != (planes or global_planes))
                 diffraction_changed = (self.diffraction_color_for_state(state) != diffraction or
                                        settings.diffraction != state.display_settings.diffraction or
+                                       any(getattr(settings.diffraction, name) is None for name in changed_parameters) or
                                        max_hkl_changed and settings.diffraction.max_hkl is None)
                 controller = self.controller_by_panel_id(state.panel_id)
                 element_colors_changed = panel_colors != state.element_colors or (panel_colors is None and bool(changed_elements) and any(
@@ -8326,6 +8475,18 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
                 self.global_display_settings = copy.deepcopy(draft.display)
                 self.vector_colors, self.plane_colors = draft.vector_colors.copy(), draft.plane_colors.copy()
                 self.global_diffraction_color = draft.diffraction_color
+                self._diffraction_defaults = global_parameters.copy()
+                for name, (_getter, widget_name) in DIFFRACTION_PARAMETERS.items():
+                    control = getattr(self, widget_name, None)
+                    if control is not None:
+                        value = global_parameters[name]
+                        if name == "camera_length_mm":
+                            value = f"{value:g} mm"
+                            if value not in control.options:
+                                control.set_options([*control.options, value])
+                        elif name == "intensity_threshold":
+                            value = f"{value:g}"
+                        control.value = value
                 self._max_hkl = max_hkl
                 if self.max_hkl_input is not None:
                     self.max_hkl_input.value = max_hkl
@@ -8360,7 +8521,9 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
                     diffraction_ids.add(state.panel_id)
             if diffraction_ids:
                 self.redraw_panel_diffractions(diffraction_ids)
-            combo_ids = {state.panel_id for state in self.panel_states} if global_annotations_changed or master_visibility_changed else diffraction_ids
+            combo_ids = ({state.panel_id for state in self.panel_states}
+                         if global_annotations_changed or master_visibility_changed or changed_parameters & {"camera_length_mm", "voltage_kv"}
+                         else diffraction_ids)
             if combo_ids:
                 self.refresh_combo_panels_for_sources(combo_ids)
             if panel_id is None:
@@ -8950,7 +9113,7 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         self.set_status(f"Deleted crystal: {name}")
         ui.notify(f"Deleted crystal: {name}", type="positive")
 
-    async def load_cif_upload(self, event: Any) -> None:
+    async def load_cif_upload(self, event: Any, *, open_panel: bool = True) -> CrystalDefinition | None:
         upload_name = Path(str(getattr(event.file, "name", "uploaded.cif"))).name
         suffix = Path(upload_name).suffix or ".cif"
         temp_path: Path | None = None
@@ -8966,7 +9129,7 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
                 definition.name = f"{base_name} {counter}"
                 counter += 1
             saved = self.library.save_new(definition, USER_LIBRARY_SCOPE)
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             message = str(exc)
             self.set_status(f"CIF import failed: {message}")
             ui.notify(message, type="negative")
@@ -8976,7 +9139,8 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
                 temp_path.unlink(missing_ok=True)
 
         self.refresh_panel_crystal_select_options()
-        self.add_panel(crystal_name=saved.name)
+        if open_panel:
+            self.add_panel(crystal_name=saved.name)
         self.refresh_crystal_list()
         self.set_status(f"Loaded CIF: {saved.name}")
         ui.notify(f"Loaded CIF: {saved.name}", type="positive")
@@ -8985,6 +9149,7 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         sender = getattr(event, "sender", None)
         if sender is not None and hasattr(sender, "reset"):
             sender.reset()
+        return saved
 
     def add_styles(self) -> None:
         ui.add_css(
@@ -9706,8 +9871,11 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
                 gap: 10px;
             }
             .panel-frame-settings, .panel-element-sizes, .panel-cell-counts,
-            .panel-background-settings, .annotation-style-grid, .theme-color-grid {
+            .panel-background-settings, .annotation-style-grid, .theme-color-grid, .diffraction-settings-grid {
                 max-width: 640px;
+            }
+            @container (max-width: 460px) {
+                .diffraction-settings-grid { grid-template-columns: minmax(0, 1fr) !important; }
             }
             @container (max-width: 340px) {
                 .panel-frame-settings,
@@ -10493,8 +10661,34 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         self.refresh_diffractions()
 
     def current_simulation_method(self) -> str:
-        value = str(getattr(getattr(self, "simulation_method_input", None), "value", SIMULATION_METHOD) or SIMULATION_METHOD)
+        value = str(self.global_diffraction_parameter("simulation_method", SIMULATION_METHOD) or SIMULATION_METHOD)
         return value if value in SIMULATION_METHODS else SIMULATION_METHOD
+
+    def global_diffraction_parameter(self, name: str, default: Any) -> Any:
+        control = getattr(self, DIFFRACTION_PARAMETERS[name][1], None)
+        return control.value if control is not None else getattr(self, "_diffraction_defaults", {}).get(name, default)
+
+    def diffraction_parameter(self, name: str, settings: PanelDiffractionSettings | None = None) -> Any:
+        if name == "simulation_method" and getattr(self, "_diffraction_method_override", None) is not None:
+            return self._diffraction_method_override
+        value = getattr(settings, name, None)
+        return getattr(self, DIFFRACTION_PARAMETERS[name][0])() if value is None else value
+
+    def detector_scale_for_settings(self, settings: PanelDiffractionSettings | None = None) -> float:
+        return detector_scale_mm_per_nm_inv(self.diffraction_parameter("camera_length_mm", settings),
+                                            self.diffraction_parameter("voltage_kv", settings))
+
+    def reciprocal_units_for_state(self, state: PanelState) -> float:
+        return 1.0 / max(self.detector_scale_for_settings(state.display_settings.diffraction), 1e-12)
+
+    def combo_detector_spots(self, spots: np.ndarray, state: PanelState) -> np.ndarray:
+        # All overlaid patterns need the same coordinate scale for one meaningful scale bar.
+        ratio = self.current_detector_scale_mm_per_nm_inv() / self.detector_scale_for_settings(state.display_settings.diffraction)
+        if abs(ratio - 1) < 1e-12:
+            return spots
+        result = spots.astype(float, copy=True)
+        result[:, :2] *= ratio
+        return result
 
     def always_snap_back_view(self) -> bool:
         return bool(getattr(getattr(self, "snap_back_input", None), "value", True))
@@ -10509,11 +10703,11 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         return bool(getattr(getattr(self, "show_zone_axis_input", None), "value", False))
 
     def current_voltage_kv(self) -> float:
-        value = getattr(getattr(self, "voltage_input", None), "value", DEFAULT_VOLTAGE_KV)
+        value = self.global_diffraction_parameter("voltage_kv", DEFAULT_VOLTAGE_KV)
         return max(float(value or DEFAULT_VOLTAGE_KV), 1e-6)
 
     def current_thickness_nm(self) -> float:
-        value = getattr(getattr(self, "thickness_input", None), "value", DEFAULT_THICKNESS_NM)
+        value = self.global_diffraction_parameter("thickness_nm", DEFAULT_THICKNESS_NM)
         return max(float(value or DEFAULT_THICKNESS_NM), 0.05)
 
     def current_max_hkl(self) -> int:
@@ -10525,7 +10719,7 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         return self.current_max_hkl() if value is None else int(value)
 
     def current_spot_intensity_threshold(self) -> float:
-        value = getattr(getattr(self, "spot_threshold_input", None), "value", DEFAULT_SPOT_INTENSITY_THRESHOLD)
+        value = self.global_diffraction_parameter("intensity_threshold", DEFAULT_SPOT_INTENSITY_THRESHOLD)
         try:
             threshold = float(str(value if value is not None else DEFAULT_SPOT_INTENSITY_THRESHOLD).strip())
         except (TypeError, ValueError):
@@ -10533,7 +10727,7 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         return min(max(threshold, MIN_SPOT_INTENSITY_THRESHOLD), 1.0)
 
     def current_spot_size_scaling_effect(self) -> float:
-        value = getattr(getattr(self, "spot_size_scaling_input", None), "value", DEFAULT_SPOT_SIZE_SCALING)
+        value = self.global_diffraction_parameter("size_scaling", DEFAULT_SPOT_SIZE_SCALING)
         try:
             scaling = float(value if value is not None else DEFAULT_SPOT_SIZE_SCALING)
         except (TypeError, ValueError):
@@ -10541,40 +10735,39 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         return min(max(scaling, 0.0), 1.0)
 
     def current_intensity_compression_factor(self) -> float:
-        value = getattr(
-            getattr(self, "intensity_compression_input", None),
-            "value",
-            DEFAULT_INTENSITY_COMPRESSION_FACTOR,
-        )
+        value = self.global_diffraction_parameter("compression", DEFAULT_INTENSITY_COMPRESSION_FACTOR)
         try:
             compression = float(value if value is not None else DEFAULT_INTENSITY_COMPRESSION_FACTOR)
         except (TypeError, ValueError):
             compression = DEFAULT_INTENSITY_COMPRESSION_FACTOR
-        return min(max(compression, 10.0), 200.0)
+        return min(max(compression, 0.0), 200.0)
 
     def uniform_spot_brightness(self) -> bool:
-        return bool(getattr(getattr(self, "uniform_spot_brightness_input", None), "value", False))
+        return bool(self.global_diffraction_parameter("uniform_brightness", False))
 
-    def diffraction_display_intensities(self, raw_intensity: np.ndarray) -> np.ndarray:
+    def diffraction_display_intensities(self, raw_intensity: np.ndarray,
+                                       settings: PanelDiffractionSettings | None = None) -> np.ndarray:
         intensity = np.maximum(raw_intensity, 0.0)
-        compression = self.current_intensity_compression_factor()
+        compression = self.diffraction_parameter("compression", settings)
+        if compression == 0:
+            return intensity
         return np.log1p(compression * intensity) / math.log1p(compression)
 
     def diffraction_spot_sizes(self, intensity: np.ndarray, state: PanelState) -> np.ndarray:
-        sizes = BASE_DIFFRACTION_MARKER_SIZE + EXTRA_DIFFRACTION_MARKER_SIZE * self.current_spot_size_scaling_effect() * intensity**1.18
+        sizes = BASE_DIFFRACTION_MARKER_SIZE + EXTRA_DIFFRACTION_MARKER_SIZE * self.diffraction_parameter("size_scaling", state.display_settings.diffraction) * intensity**1.18
         return sizes * state.display_settings.diffraction.spot_scale
 
     def diffraction_spot_opacities(self, intensity: np.ndarray, combo: bool = False,
                                   *, state: PanelState | None = None) -> np.ndarray:
         base, scale = (0.14, 0.70) if combo else (0.18, 0.82)
         opacity = state.display_settings.diffraction.spot_opacity if state is not None else 1.0
-        if self.uniform_spot_brightness():
+        if self.diffraction_parameter("uniform_brightness", state.display_settings.diffraction if state else None):
             # Preserve relative intensities for filtering, size scaling, labels, and hover text.
             return np.full_like(intensity, (base + scale) * opacity, dtype=float)
         return (base + scale * intensity) * opacity
 
     def current_camera_length_mm(self) -> float:
-        value = getattr(getattr(self, "camera_length_input", None), "value", f"{DEFAULT_CAMERA_LENGTH_MM:g} mm")
+        value = self.global_diffraction_parameter("camera_length_mm", f"{DEFAULT_CAMERA_LENGTH_MM:g} mm")
         match = re.match(r"\s*([0-9]*\.?[0-9]+)", str(value or ""))
         if not match:
             return DEFAULT_CAMERA_LENGTH_MM
@@ -10826,6 +11019,9 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
             if controller.state.crystal_name in options:
                 controller.crystal_select.value = controller.state.crystal_name
             controller.crystal_select.update()
+        workspace = getattr(self, "dynamical_workspace", None)
+        if workspace is not None:
+            workspace.refresh_crystal_options()
 
     def sync_panel_inputs_from_state(self, controller: PanelController) -> None:
         state = controller.state
@@ -10909,6 +11105,8 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
             self.refresh_combo_panels_for_sources(affected_panel_ids)
 
     def refresh_diffractions(self, clear_cache: bool = False) -> None:
+        if getattr(self, "_applying_display_settings", False):
+            return
         if clear_cache:
             self.model_cache.clear()
             self.clear_scientific_caches()
@@ -10928,7 +11126,8 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         return next((controller for controller in self.combo_controllers if controller.state.combo_id == combo_id), None)
 
     def diffraction_spot_cache_key(self, state: PanelState, model: CrystalModel) -> tuple[Any, ...]:
-        method = self.current_simulation_method()
+        settings = state.display_settings.diffraction
+        method = self.diffraction_parameter("simulation_method", settings)
         view = normalize_vector(state.view_vector)
         if view is None:
             view = np.array(state.view_vector, dtype=float)
@@ -10936,11 +11135,11 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
             method,
             crystal_model_key(model),
             self.max_hkl_for_state(state),
-            round(self.current_voltage_kv(), 5),
-            round(self.current_thickness_nm(), 5),
-            round(self.current_camera_length_mm(), 5),
-            self.current_spot_intensity_threshold(),
-            round(self.current_intensity_compression_factor(), 5),
+            self.diffraction_parameter("voltage_kv", settings),
+            self.diffraction_parameter("thickness_nm", settings),
+            self.diffraction_parameter("camera_length_mm", settings),
+            self.diffraction_parameter("intensity_threshold", settings),
+            self.diffraction_parameter("compression", settings),
             tuple(float(value) for value in np.round(view, 6)),
             round(float(state.roll), 5),
         )
@@ -10948,16 +11147,15 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
     def diffraction_spots_for_state(self, state: PanelState, model: CrystalModel | None = None) -> np.ndarray:
         model = model or self.model_for(state.crystal_name)
         key = self.diffraction_spot_cache_key(state, model)
+        settings = state.display_settings.diffraction
         cached = self.diffraction_spot_cache.get(key)
-        if cached is not None:
-            return cached
-        if self.current_simulation_method() == SIMULATION_METHOD_PYMATGEN:
-            spots = self.compute_pymatgen_tem_spots(model, state.view_vector, state.roll, max_hkl=self.max_hkl_for_state(state))
-        else:
-            spots = self.compute_ewald_spots(model, state.view_vector, state.roll, max_hkl=self.max_hkl_for_state(state))
-        self.diffraction_spot_cache[key] = spots
-        self.trim_cache(self.diffraction_spot_cache, 512)
-        return spots
+        if cached is None:
+            compute = (self.compute_pymatgen_tem_spots if self.diffraction_parameter("simulation_method", settings) == SIMULATION_METHOD_PYMATGEN
+                       else self.compute_ewald_spots)
+            cached = compute(model, state.view_vector, state.roll, max_hkl=self.max_hkl_for_state(state), settings=settings)
+            self.diffraction_spot_cache[key] = cached
+            self.trim_cache(self.diffraction_spot_cache, 512)
+        return cached if settings.show_direct_beam else cached[np.any(cached[:, 3:6] != 0, axis=1)]
 
     def bound_motion_panel_ids(self, source_panel_id: int) -> set[int]:
         connected = {source_panel_id}
@@ -11011,14 +11209,15 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         self.refresh_combo_panels_for_sources(affected_panel_ids)
 
     def pymatgen_tem_reflections(self, model: CrystalModel, zone_axis: tuple[int, int, int],
-                                *, max_hkl: int | None = None) -> np.ndarray | None:
+                                *, max_hkl: int | None = None, settings: PanelDiffractionSettings | None = None) -> np.ndarray | None:
         max_order = self.current_max_hkl() if max_hkl is None else max_hkl
-        camera_length = max(int(round(self.current_camera_length_mm() / 10.0)), 1)
+        camera_length = max(int(round(self.diffraction_parameter("camera_length_mm", settings) / 10.0)), 1)
+        voltage = self.diffraction_parameter("voltage_kv", settings)
         cache_key = (
             crystal_model_key(model),
             zone_axis,
             max_order,
-            round(self.current_voltage_kv(), 5),
+            voltage,
             camera_length,
         )
         cached = self.pymatgen_tem_cache.get(cache_key)
@@ -11031,7 +11230,7 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
             calculator_class = occupancy_aware_tem_calculator_class(TEMCalculator)
             calculator = calculator_class(
                 symprec=None,
-                voltage=self.current_voltage_kv(),
+                voltage=voltage,
                 beam_direction=zone_axis,
                 camera_length=camera_length,
             )
@@ -11049,9 +11248,9 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         return reflections
 
     def compute_pymatgen_tem_spots(self, model: CrystalModel, view_vector: np.ndarray, roll: float,
-                                   *, max_hkl: int | None = None) -> np.ndarray:
+                                   *, max_hkl: int | None = None, settings: PanelDiffractionSettings | None = None) -> np.ndarray:
         zone_axis = integer_zone_axis_from_view(model, view_vector)
-        reflections = self.pymatgen_tem_reflections(model, zone_axis, max_hkl=max_hkl)
+        reflections = self.pymatgen_tem_reflections(model, zone_axis, max_hkl=max_hkl, settings=settings)
         if reflections is None:
             return np.empty((0, 6), dtype=float)
         if not len(reflections):
@@ -11060,15 +11259,15 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         try:
             hkl = reflections[:, :3].astype(int)
             raw_intensity = reflections[:, 3].astype(float)
-            threshold = self.current_spot_intensity_threshold()
+            threshold = self.diffraction_parameter("intensity_threshold", settings)
             normal = normalize_vector(view_vector)
             if normal is None:
                 normal = normalize_vector(direction_to_cart(zone_axis, model))
             if normal is None:
                 normal = np.array([1.0, 0.0, 0.0])
             u_axis, v_axis = projection_basis(normal, roll)
-            detector_scale = self.current_detector_scale_mm_per_nm_inv()
-            display_intensity = self.diffraction_display_intensities(raw_intensity)
+            detector_scale = self.detector_scale_for_settings(settings)
+            display_intensity = self.diffraction_display_intensities(raw_intensity, settings)
             nonzero = ~np.all(hkl == 0, axis=1)
             visible = (display_intensity > threshold) & nonzero
             g_vectors = hkl[visible].astype(float) @ model.reciprocal
@@ -11094,7 +11293,7 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
             return np.empty((0, 6), dtype=float)
 
     def compute_ewald_spots(self, model: CrystalModel, view_vector: np.ndarray, roll: float,
-                            *, max_hkl: int | None = None) -> np.ndarray:
+                            *, max_hkl: int | None = None, settings: PanelDiffractionSettings | None = None) -> np.ndarray:
         hkl, reciprocal_points, structure_intensity = self.reciprocal_points_for_model(model, max_hkl=max_hkl)
         if len(hkl) == 0:
             return np.empty((0, 6), dtype=float)
@@ -11105,11 +11304,11 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         x_screen = reciprocal_points @ u_axis
         y_screen = reciprocal_points @ v_axis
         depth = reciprocal_points @ normal
-        detector_scale = self.current_detector_scale_mm_per_nm_inv()
+        detector_scale = self.detector_scale_for_settings(settings)
         x_plot = detector_scale * x_screen
         y_plot = detector_scale * y_screen
 
-        wavelength_nm = electron_wavelength_nm(self.current_voltage_kv())
+        wavelength_nm = electron_wavelength_nm(self.diffraction_parameter("voltage_kv", settings))
         ewald_radius = 1.0 / wavelength_nm
         g_perp2 = x_screen * x_screen + y_screen * y_screen
         valid_curvature = g_perp2 < ewald_radius * ewald_radius
@@ -11117,7 +11316,7 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         curvature[valid_curvature] = ewald_radius - np.sqrt(ewald_radius * ewald_radius - g_perp2[valid_curvature])
         excitation_error = depth + curvature
 
-        thickness = self.current_thickness_nm()
+        thickness = self.diffraction_parameter("thickness_nm", settings)
         thickness_shape = np.sinc(excitation_error * thickness) ** 2
         # high_angle_envelope = np.exp(-0.0008 * g_perp2)
         # raw_intensity = structure_intensity * thickness_shape * high_angle_envelope
@@ -11126,8 +11325,8 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         raw_intensity[zero_beam] = max(float(raw_intensity.max(initial=1.0)), 1.0)
         if raw_intensity.max(initial=0.0) > 0:
             raw_intensity = raw_intensity / raw_intensity.max()
-        display_intensity = self.diffraction_display_intensities(raw_intensity)
-        visible = (display_intensity > self.current_spot_intensity_threshold()) & valid_curvature
+        display_intensity = self.diffraction_display_intensities(raw_intensity, settings)
+        visible = (display_intensity > self.diffraction_parameter("intensity_threshold", settings)) & valid_curvature
         return np.column_stack(
             (
                 x_plot[visible],

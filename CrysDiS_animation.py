@@ -232,7 +232,7 @@ def animation_extent(api: Any, model: Any, state: Any) -> float:
     return max(1.0, 2.7 * max((np.linalg.norm(point) for point in points), default=1.0))
 
 
-def export_snapshot(api: Any, controller: Any, method: str) -> Any:
+def export_snapshot(api: Any, controller: Any, method: str | None = None) -> Any:
     """Reuse the scientific methods with private caches and frozen settings, without UI references."""
     source = controller.simulator
     simulator = object.__new__(api.SimulatorApp)
@@ -248,7 +248,9 @@ def export_snapshot(api: Any, controller: Any, method: str) -> Any:
                  "show_scale_bars", "show_zone_axis_on_diffraction", "use_hex_four_index_basis"):
         value = getattr(source, name)()
         setattr(simulator, name, lambda value=value: value)
-    simulator.current_simulation_method = lambda: method
+    global_method = source.current_simulation_method() if method is None else method
+    simulator.current_simulation_method = lambda: global_method
+    simulator._diffraction_method_override = method
     model = copy.deepcopy(source.model_for(controller.state.crystal_name))
     simulator.model_for = lambda _name: model
     for name in ("plane_palette", "vector_palette"):
@@ -262,6 +264,15 @@ def export_snapshot(api: Any, controller: Any, method: str) -> Any:
     snapshot = api.PanelController(simulator, copy.deepcopy(controller.state))
     snapshot.current_model = snapshot.display_model(model)
     return snapshot
+
+
+def diffraction_metadata(api: Any, controller: Any, *, global_defaults: bool = False) -> dict:
+    simulator, state = controller.simulator, controller.state
+    settings = None if global_defaults else state.display_settings.diffraction
+    values = {getter: simulator.diffraction_parameter(name, settings)
+              for name, (getter, _control) in api.DIFFRACTION_PARAMETERS.items()}
+    values["current_max_hkl"] = simulator.current_max_hkl() if global_defaults else simulator.max_hkl_for_state(state)
+    return values
 
 
 def render_diffraction(api: Any, controller: Any, size: int, transparent: bool,
@@ -294,6 +305,9 @@ def render_diffraction(api: Any, controller: Any, size: int, transparent: bool,
         spots = source_sim.diffraction_spots_for_state(source_state, source_model)
         if not len(spots):
             continue
+        if sources:
+            spots = spots.astype(float, copy=True)
+            spots[:, :2] *= sim.current_detector_scale_mm_per_nm_inv() / source_sim.detector_scale_for_settings(source_state.display_settings.diffraction)
         intensity = spots[:, 2]
         marker = source_sim.diffraction_spot_sizes(intensity, source_state)
         spot_color = source_sim.display_diffraction_color(source_state, backgrounds.diffraction)
@@ -307,7 +321,8 @@ def render_diffraction(api: Any, controller: Any, size: int, transparent: bool,
     settings = api.display_annotations(sim.global_display_settings if sources else state.display_settings)
     show_scale = sim.show_scale_bars() if sources else controller.annotation_visible("scale")
     if show_scale:
-        shapes, labels = api.diffraction_scale_bar_items(limit, sim.current_reciprocal_units_per_plot_unit(), settings)
+        units = sim.current_reciprocal_units_per_plot_unit() if sources else sim.reciprocal_units_for_state(state)
+        shapes, labels = api.diffraction_scale_bar_items(limit, units, settings)
         for shape in shapes:
             ax.plot([shape["x0"], shape["x1"]], [shape["y0"], shape["y1"]],
                     color=shape["line"]["color"], linewidth=shape["line"]["width"] * .65, alpha=shape["opacity"])
@@ -747,7 +762,7 @@ async def initialize_three_renderer(api: Any, key: str, snapshot: Any, height: i
 async def render_static_three_png(api: Any, controller: Any, dpi: float, transparent: bool,
                                   view: np.ndarray | None = None, roll: float | None = None,
                                   atom_shading: str = "mild", occupancy_colors: str = "panel") -> bytes:
-    snapshot = export_snapshot(api, controller, controller.simulator.current_simulation_method())
+    snapshot = export_snapshot(api, controller)
     state = snapshot.state
     frame = api.orientation_frame(state.view_vector if view is None else view, state.roll if roll is None else roll)
     extent = animation_extent(api, snapshot.current_model, state)
@@ -1151,10 +1166,7 @@ class AnimationDialog:
                             "occupancy_colors": occupancy_colors,
                             "display_settings": asdict(snapshot.state.display_settings),
                             "element_colors": snapshot.simulator.element_colors.copy(),
-                            "simulation": {name: getattr(snapshot.simulator, name)() for name in (
-                                "current_max_hkl", "current_voltage_kv", "current_thickness_nm", "current_camera_length_mm",
-                                "current_spot_intensity_threshold", "current_intensity_compression_factor",
-                                "uniform_spot_brightness")}}
+                            "simulation": diffraction_metadata(self.api, snapshot)}
                 if not start_only:
                     await asyncio.to_thread(encode_animation, paths, output, durations, metadata, bool(self.loop.value), self.cancelled)
                 self.cancel_check()
@@ -1425,14 +1437,12 @@ class ComboAnimationDialog(AnimationDialog):
                 "show_crystal_name": show_crystal_name, "atom_shading": atom_shading, "occupancy_colors": occupancy_colors,
                 "panels": {str(p): {"crystal": snapshots[p].state.crystal_name, "content": contents[p],
                     "display_settings": asdict(snapshots[p].state.display_settings),
+                    "simulation": diffraction_metadata(self.api, snapshots[p]),
                     "element_colors": snapshots[p].simulator.element_colors.copy(),
                     "diffraction_color": snapshots[p].state.diffraction_color,
                     "plane_colors": snapshots[p].simulator.plane_palette(p), "vector_colors": snapshots[p].simulator.vector_palette(p),
                     "plane_text": snapshots[p].state.plane_text, "vector_text": snapshots[p].state.vector_text} for p in ids},
-                "simulation": {name: getattr(snapshots[ids[0]].simulator, name)() for name in (
-                    "current_max_hkl", "current_voltage_kv", "current_thickness_nm", "current_camera_length_mm",
-                    "current_spot_intensity_threshold", "current_intensity_compression_factor",
-                    "uniform_spot_brightness")}}
+                "simulation": diffraction_metadata(self.api, snapshots[ids[0]], global_defaults=True)}
             with tempfile.TemporaryDirectory(prefix="crysdis-combo-animation-") as folder:
                 root = Path(folder)
                 streams: dict[int, list[Path]] = {}

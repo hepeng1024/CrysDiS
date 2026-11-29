@@ -3,6 +3,12 @@ set -euo pipefail
 
 APP_NAME="CrysDiS"
 
+PACKAGE_DATA_ARGS=(--collect-data pymatgen --collect-data periodictable)
+if python -c 'import importlib.util, sys; sys.exit(importlib.util.find_spec("abtem") is None)'; then
+  PACKAGE_DATA_ARGS+=(--collect-all abtem --collect-data ase --collect-data dask
+                     --copy-metadata abtem --copy-metadata ase --copy-metadata numpy)
+fi
+
 rm -rf build dist "${APP_NAME}.spec"
 
 # Create a macOS .icns icon from assets/CrysDiS.png if assets/CrysDiS.icns does not exist.
@@ -30,8 +36,7 @@ python -m PyInstaller \
   --name "$APP_NAME" \
   --icon "assets/CrysDiS.icns" \
   --osx-bundle-identifier "edu.umich.hepeng.CrysDiS" \
-  --collect-data "pymatgen" \
-  --collect-data "periodictable" \
+  "${PACKAGE_DATA_ARGS[@]}" \
   --add-data "assets:assets" \
   --add-data "custom_crystals_local.json:." \
   CrysDiS.py

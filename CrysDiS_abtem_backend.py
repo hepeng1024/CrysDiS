@@ -1,0 +1,665 @@
+"""Optional abTEM calculations and portable, non-pickle SAED projects.
+
+This module deliberately does not import NiceGUI or CrysDiS. Calculations run in
+a disposable process, so cancellation cannot leave the UI's scientific state
+or abTEM's global configuration partially modified.
+"""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import math
+import os
+import re
+import sys
+import time
+import traceback
+import zipfile
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+
+PROJECT_FORMAT = "crysdis-saed"
+MAX_PROJECT_BYTES = 256 * 1024 * 1024
+MAX_ATOMS = 1_000_000
+MAX_FRAMES = 101
+MAX_WORKERS = 16
+MAX_MEMORY_MB = 10240
+AFFINE_NUMERICAL_TOLERANCE_PERCENT = 1e-4
+AFFINE_COMPARISON_EPS_PERCENT = 1e-7
+
+
+@dataclass
+class SimulationSpec:
+    source: dict = field(default_factory=dict)
+    method: str = "multislice"
+    zone: list[float] = field(default_factory=lambda: [0., 0., 1.])
+    horizontal: list[float] | None = None
+    roll_deg: float = 0.
+    voltage_kv: float = 200.
+    thickness_nm: float = 30.
+    experiment: str = "single"
+    series_start: float = 0.
+    series_stop: float = 30.
+    series_count: int = 11
+    rotation_axis: str = "y"
+    precession_mrad: float = 10.
+    precession_steps: int = 12
+    parametrization: str = "lobato"
+    sampling_angstrom: float = .1
+    slice_angstrom: float = 1.
+    projection: str = "finite"
+    repeat_x: int = 2
+    repeat_y: int = 2
+    max_repetitions: int = 6
+    allow_transform: bool = False
+    max_transform_percent: float = .5
+    max_angle_mrad: float = 30.
+    g_max_inv_nm: float = 15.
+    sg_max_inv_nm: float = 1.
+    centering: str = "P"
+    thermal: bool = False
+    sigma_angstrom: float = .08
+    element_sigmas: dict = field(default_factory=dict)
+    configurations: int = 8
+    seed: int = 42
+    # Retain old project values; occupancy handling is now automatic for both solvers.
+    occupancy_mode: str = "auto"
+    workers: int = 2
+    precision: str = "float64"
+    max_beams: int = 1200
+    memory_mb: int = 1024
+
+    @classmethod
+    def from_dict(cls, values: dict) -> "SimulationSpec":
+        if not isinstance(values, dict):
+            raise ValueError("Invalid experiment settings.")
+        unknown = set(values) - set(cls.__dataclass_fields__)
+        if unknown:
+            raise ValueError(f"Unknown experiment setting: {sorted(unknown)[0]}")
+        spec = cls(**values)
+        spec.validate()
+        return spec
+
+    def validate(self) -> None:
+        choices = {"method": ("bloch", "multislice"), "experiment": ("single", "thickness", "rotation", "precession"),
+                   "rotation_axis": ("x", "y", "z"), "parametrization": ("lobato", "kirkland"),
+                   "projection": ("finite", "infinite"), "precision": ("float32", "float64"),
+                   "occupancy_mode": ("auto", "average", "sampled"), "centering": ("P", "F", "I", "A", "B", "C", "auto")}
+        for key, allowed in choices.items():
+            if getattr(self, key) not in allowed:
+                raise ValueError(f"Invalid {key.replace('_', ' ')}.")
+        bounds = {"voltage_kv": (20, 1000), "thickness_nm": (.01, 1000), "sampling_angstrom": (.02, 1),
+                  "slice_angstrom": (.05, 10), "max_angle_mrad": (1, 250), "g_max_inv_nm": (1, 100),
+                  "sg_max_inv_nm": (.001, 10), "sigma_angstrom": (0, 1), "precession_mrad": (0, 100),
+                  "max_transform_percent": (0, 5), "roll_deg": (-3600, 3600)}
+        for key, (low, high) in bounds.items():
+            value = float(getattr(self, key))
+            if not math.isfinite(value) or not low <= value <= high:
+                raise ValueError(f"{key.replace('_', ' ')} must be between {low} and {high}.")
+            setattr(self, key, value)
+        for key, low, high in (("series_count", 2, MAX_FRAMES), ("precession_steps", 3, 180),
+                               ("repeat_x", 1, 20), ("repeat_y", 1, 20), ("max_repetitions", 1, 12),
+                               ("configurations", 1, 128), ("seed", 0, 2**31-1), ("workers", 1, MAX_WORKERS),
+                               ("max_beams", 10, 6000), ("memory_mb", 128, MAX_MEMORY_MB)):
+            value = float(getattr(self, key))
+            if not math.isfinite(value) or value != int(value) or not low <= value <= high:
+                raise ValueError(f"{key.replace('_', ' ')} must be an integer between {low} and {high}.")
+            setattr(self, key, int(value))
+        for name in ("thermal", "allow_transform"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"Invalid {name} switch.")
+        for key in ("zone", "horizontal"):
+            v = getattr(self, key)
+            if v is None and key == "horizontal":
+                continue
+            a = np.asarray(v, dtype=float)
+            if a.shape != (3,) or not np.isfinite(a).all() or np.linalg.norm(a) < 1e-10:
+                raise ValueError(f"{key.capitalize()} must contain three finite, nonzero direction indices.")
+            setattr(self, key, a.tolist())
+        self.series_start, self.series_stop = float(self.series_start), float(self.series_stop)
+        if not np.isfinite([self.series_start, self.series_stop]).all():
+            raise ValueError("Series endpoints must be finite.")
+        if self.experiment == "thickness" and not 0 <= self.series_start < self.series_stop <= 1000:
+            raise ValueError("Thickness series requires 0 <= start < stop <= 1000 nm.")
+        if self.experiment == "rotation" and (self.series_start == self.series_stop or
+                max(abs(self.series_start), abs(self.series_stop)) > 180):
+            raise ValueError("Rotation series requires different endpoints between -180 and 180 degrees.")
+        if self.method == "multislice" and self.experiment == "precession" and self.precession_mrad > 17:
+            raise ValueError("Multislice beam-tilt precession is limited to 17 mrad; use Bloch waves for larger cones.")
+        if not isinstance(self.element_sigmas, dict):
+            raise ValueError("Element displacements must be a JSON object.")
+        for symbol, sigma in self.element_sigmas.items():
+            a = np.asarray(sigma, dtype=float)
+            if a.shape not in ((), (3,)) or not np.isfinite(a).all() or np.any(a < 0) or np.any(a > 1):
+                raise ValueError(f"Invalid displacement for {symbol}: use 0 to 1 \u00c5, or an x/y/z triplet.")
+        validate_source(self.source)
+
+
+def validate_source(source: dict) -> None:
+    from ase.data import atomic_numbers
+    if not isinstance(source, dict):
+        raise ValueError("Select a crystal or import a CIF first.")
+    cell = np.asarray(source.get("cell_angstrom"), dtype=float)
+    if cell.shape != (3, 3) or not np.isfinite(cell).all() or np.linalg.det(cell) < 1e-6:
+        raise ValueError("The specimen requires a finite, right-handed, nondegenerate unit cell.")
+    sites = source.get("sites", [])
+    if not isinstance(sites, list) or not 1 <= len(sites) <= 20000:
+        raise ValueError("The unit cell must contain 1 to 20000 species entries.")
+    totals: dict[tuple, float] = {}
+    for site in sites:
+        if "color" in site and (not isinstance(site["color"], str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", site["color"])):
+            raise ValueError("Site colors must be six-digit hex colors.")
+        if site.get("symbol") not in atomic_numbers or site["symbol"] == "X":
+            raise ValueError("Every site needs a real chemical element.")
+        p = np.asarray(site.get("fractional"), dtype=float)
+        o = float(site.get("occupancy", 1))
+        if p.shape != (3,) or not np.isfinite(p).all() or not math.isfinite(o) or not 0 < o <= 1:
+            raise ValueError("Invalid atomic position or occupancy.")
+        key = site_key(p)
+        totals[key] = totals.get(key, 0.) + o
+    if any(v > 1.00001 for v in totals.values()):
+        raise ValueError("Occupancies at a site exceed 1. Correct the structure before simulation.")
+
+
+def site_key(position) -> tuple:
+    p = np.mod(np.asarray(position, dtype=float), 1.)
+    p[np.isclose(p, 1., rtol=0, atol=1e-7)] = 0
+    return tuple(np.round(p, 7))
+
+
+def orientation_matrix(cell, zone, horizontal=None, roll_deg=0.) -> np.ndarray:
+    from scipy.spatial.transform import Rotation
+    cell = np.asarray(cell, dtype=float)
+    z = np.asarray(zone, dtype=float) @ cell
+    z /= np.linalg.norm(z)
+    x = (np.asarray(horizontal) @ cell if horizontal is not None
+         else np.eye(3)[int(np.argmin(np.abs(z)))])
+    x = x - np.dot(x, z) * z
+    if np.linalg.norm(x) < 1e-9:
+        raise ValueError("Horizontal direction must not be parallel to the zone axis.")
+    x /= np.linalg.norm(x)
+    return np.stack([x, np.cross(z, x), z], axis=1) @ Rotation.from_euler("z", roll_deg, degrees=True).as_matrix().T
+
+
+def base_atoms(spec: SimulationSpec):
+    from ase import Atoms
+    cell = np.asarray(spec.source["cell_angstrom"])
+    transform = orientation_matrix(cell, spec.zone, spec.horizontal, spec.roll_deg)
+    sites = spec.source["sites"]
+    atoms = Atoms([s["symbol"] for s in sites], scaled_positions=[s["fractional"] for s in sites],
+                  cell=cell @ transform, pbc=True)
+    atoms.set_array("source_index", np.arange(len(sites)))
+    return atoms, np.array([s.get("occupancy", 1.) for s in sites], dtype=float)
+
+
+def chemical_groups(spec):
+    groups: dict[tuple, list] = {}
+    for s in spec.source["sites"]:
+        groups.setdefault(site_key(s["fractional"]), []).append((s["symbol"], s.get("occupancy", 1.)))
+    return groups
+
+
+def site_component_indices(source):
+    """Source species belonging to each geometric site, including periodic aliases."""
+    groups = {}
+    for index, site in enumerate(source["sites"]):
+        groups.setdefault(site_key(site["fractional"]), []).append(index)
+    return [groups[site_key(site["fractional"])] for site in source["sites"]]
+
+
+def prepare_multislice(spec: SimulationSpec, atoms):
+    import abtem
+    from ase import Atoms
+    groups = chemical_groups(spec)
+    disordered = any(len(group) != 1 or abs(group[0][1] - 1.) > 1e-6 for group in groups.values())
+    positions, populations = list(groups), list(groups.values())
+    unique = Atoms([max(g, key=lambda p: p[1])[0] for g in populations], scaled_positions=positions, cell=atoms.cell, pbc=True)
+    unique.set_array("site_group", np.arange(len(unique)))
+    representatives = {}
+    for index, site in enumerate(spec.source["sites"]):
+        key = site_key(site["fractional"])
+        previous = representatives.get(key)
+        if previous is None or site.get("occupancy", 1.) > spec.source["sites"][previous].get("occupancy", 1.):
+            representatives[key] = index
+    unique.set_array("source_index", np.array([representatives[key] for key in positions]))
+    # Bound orthogonalization before ASE can allocate a huge repeated model.
+    box = abtem.atoms.best_orthogonal_cell(unique.cell, max_repetitions=spec.max_repetitions)
+    estimate = len(unique) * np.prod(box) / unique.get_volume()
+    if estimate > MAX_ATOMS:
+        raise ValueError(f"Orthogonalization would exceed the {MAX_ATOMS:,}-atom limit. Reduce repetitions or choose Bloch waves.")
+    orthogonal, affine = abtem.atoms.orthogonalize_cell(unique, max_repetitions=spec.max_repetitions,
+                                                       return_transform_matrix=True)
+    change = float(np.max(np.abs(affine - np.eye(3))) * 100)
+    allowed = spec.max_transform_percent if spec.allow_transform else AFFINE_NUMERICAL_TOLERANCE_PERCENT
+    if change > allowed + AFFINE_COMPARISON_EPS_PERCENT:
+        raise ValueError(f"Multislice preparation stopped: orthogonalization requires a {change:.4g}% affine adjustment "
+                         f"(strain/rotation), above the allowed {allowed:.4g}%. Increase Cell search limit, choose a "
+                         "commensurate orientation, enable Allow cell adjustment with sufficient Affine tolerance, "
+                         "or select Bloch waves. No simulation was run for this specimen orientation.")
+    target = (spec.series_stop if spec.experiment == "thickness" else spec.thickness_nm) * 10
+    nz = max(1, math.ceil(target / orthogonal.cell[2, 2]))
+    if len(orthogonal) * spec.repeat_x * spec.repeat_y * nz > MAX_ATOMS:
+        raise ValueError(f"Prepared slab would exceed {MAX_ATOMS:,} atoms before the thickness cut. Reduce thickness or lateral repetitions.")
+    slab = orthogonal * (spec.repeat_x, spec.repeat_y, nz)
+    slab = slab[slab.positions[:, 2] < target - 1e-7]
+    slab.cell[2, 2] = target
+    if not len(slab):
+        raise ValueError("The selected slab contains no atoms.")
+    grid = np.ceil(slab.cell.lengths()[:2] / spec.sampling_angstrom).astype(int)
+    slices = math.ceil(target / spec.slice_angstrom)
+    if max(grid) > 2048 or slices > 20000:
+        raise ValueError(f"Requested grid/slices are too large ({grid.tolist()}, {slices} slices). Use coarser sampling or a smaller slab.")
+    memory = int(np.prod(grid)) * (16 if spec.precision == "float64" else 8) * 16 * spec.workers
+    if memory > spec.memory_mb * 1024**2:
+        raise ValueError("Estimated multislice working memory exceeds the selected budget. Reduce sampling density or CPU workers.")
+    return slab, atoms.cell.array @ affine, populations, {
+        "affine_adjustment_percent": change, "affine_matrix": affine.tolist(), "grid": grid.tolist(),
+        "oriented_cell_nm": (atoms.cell.array / 10).tolist(),
+        "orthogonal_cell_nm": (orthogonal.cell.array / 10).tolist(),
+        "slab_cell_nm": (slab.cell.array / 10).tolist(),
+        "slices": slices, "working_memory_estimate_mb": round(memory / 1024**2, 1), "disordered": disordered,
+        "configurations": spec.configurations if spec.thermal or disordered else 1}
+
+
+def sigmas_for(spec, atoms):
+    if not spec.element_sigmas:
+        return spec.sigma_angstrom
+    values = {symbol: spec.element_sigmas.get(symbol, spec.sigma_angstrom) for symbol in sorted(set(atoms.get_chemical_symbols()))}
+    # abTEM requires every species to use the same scalar/vector shape.
+    if any(np.asarray(value).shape == (3,) for value in values.values()):
+        values = {symbol: np.broadcast_to(value, (3,)).astype(float).tolist() for symbol, value in values.items()}
+    return values
+
+
+def configuration_seeds(seed, index):
+    chemistry, thermal = np.random.SeedSequence([seed, index]).spawn(2)
+    return int(chemistry.generate_state(1)[0]), int(thermal.generate_state(1)[0])
+
+
+def sampled_atoms(slab, populations, rng):
+    from ase.data import atomic_numbers
+    result = slab.copy()
+    keep = np.ones(len(result), dtype=bool)
+    for i, group in enumerate(result.arrays["site_group"]):
+        choices = populations[int(group)]
+        probs = np.array([c[1] for c in choices])
+        probs = np.append(probs, max(0., 1. - probs.sum()))
+        probs /= probs.sum()
+        chosen = int(rng.choice(len(probs), p=probs))
+        if chosen == len(choices):
+            keep[i] = False
+        else:
+            result.numbers[i] = atomic_numbers[choices[chosen][0]]
+    result = result[keep]
+    if not len(result):
+        raise ValueError("A sampled configuration contains no atoms. Increase the simulation area.")
+    return result
+
+
+def preview_atoms(atoms, source=None, merge_sites=False) -> dict:
+    from ase.data.colors import jmol_colors
+    components = site_component_indices(source) if source is not None and "source_index" in atoms.arrays else None
+    if merge_sites and components is not None:
+        # Bloch's species rows can share a position. Only the display combines
+        # them; the occupancy-weighted StructureFactor still receives every row.
+        representatives = {}
+        for i, source_index in enumerate(atoms.arrays["source_index"]):
+            key = tuple(components[source_index])
+            previous = representatives.get(key)
+            if previous is None or source["sites"][source_index].get("occupancy", 1.) > source["sites"][atoms.arrays["source_index"][previous]].get("occupancy", 1.):
+                representatives[key] = i
+        atoms = atoms[list(representatives.values())]
+    element_counts = {}
+    disordered = False
+    if components is not None:
+        for index, count in zip(*np.unique(atoms.arrays["source_index"], return_counts=True)):
+            group = components[index]
+            disordered |= len(group) != 1 or abs(source["sites"][group[0]].get("occupancy", 1.) - 1.) > 1e-6
+            for part in group:
+                site = source["sites"][part]
+                element_counts[site["symbol"]] = element_counts.get(site["symbol"], 0.) + float(count) * site.get("occupancy", 1.)
+    palette = {z: "#" + "".join(f"{int(round(c*255)):02x}" for c in jmol_colors[z]) for z in np.unique(atoms.numbers)}
+    colors = [palette[z] for z in atoms.numbers]
+    preview = {"positions_nm": (atoms.positions / 10).tolist(), "symbols": atoms.get_chemical_symbols(),
+               "colors": colors, "cell_nm": (atoms.cell.array / 10).tolist(), "atom_count": len(atoms),
+               "preview_sampling": "all"}
+    if source is not None and "source_index" in atoms.arrays:
+        indices = atoms.arrays["source_index"].tolist()
+        preview["source_indices"] = indices
+        preview["colors"] = [source["sites"][index].get("color", color) for index, color in zip(indices, colors)]
+        preview.update(disordered=disordered, element_counts=element_counts,
+                       expected_atom_count=sum(element_counts.values()))
+    return preview
+
+
+def simulate(spec: SimulationSpec, report: Callable = lambda *a, **k: None, prepare_only=False) -> tuple[dict, dict]:
+    import abtem
+    import dask
+    from threadpoolctl import threadpool_limits
+    spec.validate()
+    with abtem.config.set({"device": "cpu", "fft": "numpy", "precision": spec.precision,
+                           "diagnostics.progress_bar": False, "diagnostics.task_progress": False}), \
+         dask.config.set(scheduler="threads", num_workers=spec.workers), threadpool_limits(limits=1):
+        return _simulate(spec, report, prepare_only)
+
+
+def _simulate(spec, report, prepare_only):
+    import abtem
+    from abtem.bloch import BlochWaves, StructureFactor
+    from scipy.spatial.transform import Rotation
+    import importlib.metadata
+
+    start = time.monotonic()
+    atoms, occupancy = base_atoms(spec)
+    meta = {"spec": asdict(spec), "versions": {p: importlib.metadata.version(p) for p in ("abtem", "ase", "numpy")},
+            "warnings": [], "frames": [], "method": spec.method, "preview": preview_atoms(atoms, spec.source, merge_sites=True)}
+    arrays: dict[str, np.ndarray] = {}
+    if spec.experiment == "rotation":
+        angles = np.linspace(spec.series_start, spec.series_stop, spec.series_count)
+    elif spec.experiment == "precession":
+        angles = np.linspace(0, 360, spec.precession_steps, endpoint=False)
+    else:
+        angles = np.array([0.])
+    thicknesses = (np.linspace(spec.series_start, spec.series_stop, spec.series_count) * 10
+                   if spec.experiment == "thickness" else np.array([spec.thickness_nm * 10]))
+    records = []
+    for angle_index, angle in enumerate(angles):
+        report("Preparing specimen", angle_index / len(angles))
+        oriented = atoms.copy()
+        if spec.experiment == "rotation":
+            r = Rotation.from_euler(spec.rotation_axis, angle, degrees=True).as_matrix()
+            oriented.positions[:] = oriented.positions @ r.T
+            oriented.cell[:] = oriented.cell.array @ r.T
+        elif spec.experiment == "precession" and spec.method == "bloch":
+            azimuth = np.deg2rad(angle)
+            r = Rotation.from_rotvec(spec.precession_mrad / 1000 * np.array([-np.sin(azimuth), np.cos(azimuth), 0.])).as_matrix()
+            oriented.positions[:] = oriented.positions @ r.T
+            oriented.cell[:] = oriented.cell.array @ r.T
+        if spec.method == "bloch":
+            from abtem.bloch.utils import reciprocal_space_gpts
+            candidates = math.prod(reciprocal_space_gpts(oriented.cell, 2 * spec.g_max_inv_nm / 10))
+            if candidates > 2_000_000 or candidates * 128 > spec.memory_mb * 1024**2:
+                raise ValueError("The structure-factor search exceeds the memory budget. Reduce the reciprocal cutoff or use a smaller crystallographic unit cell.")
+            centering = "P" if spec.centering == "auto" and np.any(occupancy != 1) else spec.centering
+            if spec.centering == "auto" and centering == "P":
+                meta["warnings"].append("Automatic centering disabled for weighted occupancies; all primitive-index candidates retained.")
+            # A structure-factor sphere twice the beam cutoff includes all g-h couplings.
+            sf = StructureFactor(oriented, g_max=2 * spec.g_max_inv_nm / 10,
+                                 parametrization=spec.parametrization, occupancy=occupancy,
+                                 thermal_sigma=sigmas_for(spec, oriented) if spec.thermal else 0., centering=centering)
+            bw = BlochWaves(sf, energy=spec.voltage_kv * 1000, sg_max=spec.sg_max_inv_nm / 10,
+                            g_max=spec.g_max_inv_nm / 10, centering=centering)
+            estimate = bw.structure_matrix_nbytes * 8
+            meta["preflight"] = {"beams": len(bw), "working_memory_estimate_mb": round(estimate / 1024**2, 1)}
+            if len(bw) > spec.max_beams or estimate > spec.memory_mb * 1024**2:
+                raise ValueError(f"Bloch calculation has {len(bw)} beams; estimated matrix workspace {estimate/1024**2:.0f} MB. Reduce reciprocal/excitation cutoffs or raise the explicit limits.")
+            if angle_index == 0 and spec.experiment != "precession":
+                meta["preview"] = preview_atoms(oriented, spec.source, merge_sites=True)
+                meta["preview_angle_deg"] = float(angle)
+            meta["occupancy_summary"] = "Bloch waves uses the occupancy-weighted periodic potential; no chemical configurations are sampled."
+            if prepare_only:
+                break
+            report(f"Bloch waves: {len(bw)} beams, orientation {angle_index+1}/{len(angles)}", angle_index / len(angles))
+            result = bw.calculate_diffraction_patterns(thicknesses).compute()
+            values = np.asarray(result.array).reshape((len(thicknesses), -1))
+            coords = np.asarray(result.positions).reshape((-1, len(result.miller_indices), 3))
+            for ti, thickness in enumerate(thicknesses):
+                records.append((result.miller_indices, values[ti], coords[min(ti, len(coords)-1)]))
+                meta["frames"].append({"thickness_nm": float(thickness / 10), "angle_deg": float(angle)})
+        else:
+            slab, reference_cell, populations, details = prepare_multislice(spec, oriented)
+            meta["preflight"] = details
+            if angle_index == 0:
+                meta["preview"] = preview_atoms(slab, spec.source)
+                meta["preview_angle_deg"] = float(angle)
+                meta["preview_preflight"] = details
+            if details["affine_adjustment_percent"] > AFFINE_NUMERICAL_TOLERANCE_PERCENT:
+                meta["warnings"].append(f"Applied affine adjustment: {details['affine_adjustment_percent']:.4g}%. Indexing uses the transformed reference cell.")
+            nconfigs = details["configurations"]
+            if details["disordered"]:
+                meta["occupancy_summary"] = (
+                    "Mixed or partial site occupancies detected. Multislice automatically samples elements/vacancies "
+                    f"and averages {nconfigs} configuration(s) per orientation"
+                    + (", including thermal displacements." if spec.thermal else ".")
+                    + " Increase Configurations to check convergence.")
+            elif spec.thermal:
+                meta["occupancy_summary"] = f"Fully occupied ordered sites. Multislice averages {nconfigs} thermal configuration(s) per orientation."
+            else:
+                meta["occupancy_summary"] = "Fully occupied ordered sites; thermal displacements off. Multislice runs once per orientation."
+            if prepare_only:
+                break
+            nslices = details["slices"]
+            selected = tuple(sorted({int(round(t / (slab.cell[2, 2] / nslices))) - 1 for t in thicknesses}))
+            # Exit indices -1 and n-1 mean the entrance and the exit of slice n.
+            stored_frames = len(selected) * (len(angles) if spec.experiment == "rotation" else 1)
+            output_bytes = int(np.prod(details["grid"])) * 8 * stored_frames
+            working_bytes = details["working_memory_estimate_mb"] * 1024**2
+            if working_bytes + 2 * output_bytes > spec.memory_mb * 1024**2:
+                raise ValueError("The requested detector series exceeds the memory budget. Reduce series points, grid size, or lateral repetitions.")
+            total = None
+            atom_counts = []
+            for ci in range(nconfigs):
+                report(f"Multislice: orientation {angle_index+1}/{len(angles)}, configuration {ci+1}/{nconfigs}",
+                       (angle_index + ci/nconfigs) / len(angles))
+                chemical_seed, thermal_seed = configuration_seeds(spec.seed, ci)
+                config = sampled_atoms(slab, populations, np.random.default_rng(chemical_seed)) if details["disordered"] else slab
+                atom_counts.append(len(config))
+                ensemble = (abtem.FrozenPhonons(config, num_configs=1, sigmas=sigmas_for(spec, config), seed=thermal_seed)
+                            if spec.thermal else config)
+                potential = abtem.Potential(ensemble, sampling=spec.sampling_angstrom, slice_thickness=spec.slice_angstrom,
+                                            parametrization=spec.parametrization, projection=spec.projection, exit_planes=selected)
+                wave = abtem.PlaneWave(energy=spec.voltage_kv * 1000)
+                if spec.experiment == "precession":
+                    wave.tilt = (spec.precession_mrad * np.cos(np.deg2rad(angle)), spec.precession_mrad * np.sin(np.deg2rad(angle)))
+                measurement = wave.multislice(potential).diffraction_patterns(max_angle=spec.max_angle_mrad).reduce_ensemble().compute()
+                if total is None:
+                    total = measurement.copy()
+                    total.array[:] = measurement.array / nconfigs
+                else:
+                    total.array[:] += measurement.array / nconfigs
+            meta.setdefault("configuration_atom_counts", []).append(atom_counts)
+            xy = total.coordinates
+            patterns = total.array.reshape((-1, len(xy[0]), len(xy[1])))
+            actual_t = list(potential.exit_thicknesses)
+            if len(actual_t) != len(patterns):
+                raise ValueError("Unexpected abTEM thickness-axis shape.")
+            indexed = total.index_diffraction_spots(reference_cell, centering="P", energy=spec.voltage_kv * 1000).compute()
+            intensities = indexed.array.reshape((len(patterns), -1))
+            coords = np.asarray(indexed.positions).reshape((-1, len(indexed.miller_indices), 3))
+            for ti, thickness in enumerate(actual_t):
+                frame = len(meta["frames"])
+                if spec.experiment == "precession":
+                    contribution = np.asarray(patterns[ti], dtype=float) / len(angles)
+                    if "pixels_0" in arrays:
+                        arrays["pixels_0"] += contribution
+                    else:
+                        arrays["pixels_0"] = contribution
+                        arrays["qx_0"], arrays["qy_0"] = np.asarray(xy[0]) * 10, np.asarray(xy[1]) * 10
+                else:
+                    arrays[f"pixels_{frame}"] = np.asarray(patterns[ti])
+                    arrays[f"qx_{frame}"] = np.asarray(xy[0]) * 10
+                    arrays[f"qy_{frame}"] = np.asarray(xy[1]) * 10
+                records.append((indexed.miller_indices, intensities[ti], coords[min(ti, len(coords)-1)]))
+                meta["frames"].append({"thickness_nm": float(thickness / 10), "angle_deg": float(angle)})
+            if angle_index == 0:
+                # Stream the static projection instead of materializing a full 3D potential.
+                preview_config = sampled_atoms(slab, populations, np.random.default_rng(configuration_seeds(spec.seed, 0)[0])) if details["disordered"] else slab
+                pp = abtem.Potential(preview_config, sampling=max(spec.sampling_angstrom, .15),
+                                     slice_thickness=spec.slice_angstrom, parametrization=spec.parametrization, projection=spec.projection)
+                projected = np.zeros(pp.gpts, dtype=float)
+                for potential_slice in pp.generate_slices():
+                    projected += np.asarray(potential_slice.array).sum(axis=-3)
+                arrays["potential"] = projected
+                meta["potential_extent_nm"] = (slab.cell.lengths()[:2] / 10).tolist()
+                meta["potential_description"] = "Static projected potential of the first chemical configuration" if details["disordered"] else "Static projected potential"
+    if records:
+        keys = sorted({tuple(int(x) for x in row) for hkl, _i, _p in records for row in hkl})
+        lookup = {hkl: i for i, hkl in enumerate(keys)}
+        intensities = np.zeros((len(records), len(keys)))
+        positions = np.zeros((len(records), len(keys), 3))
+        for frame, (hkl, values, coords) in enumerate(records):
+            reciprocal = np.linalg.inv(atoms.cell.array).T
+            if spec.experiment == "rotation":
+                reciprocal = reciprocal @ Rotation.from_euler(spec.rotation_axis, meta["frames"][frame]["angle_deg"], degrees=True).as_matrix().T
+            positions[frame] = np.asarray(keys) @ reciprocal * 10
+            for row, intensity, position in zip(hkl, values, coords):
+                idx = lookup[tuple(int(x) for x in row)]
+                intensities[frame, idx], positions[frame, idx] = float(intensity), position * 10
+        arrays.update(hkl=np.array(keys, dtype=int), intensities=intensities, positions=positions)
+        if spec.experiment == "precession":
+            arrays["intensities"] = intensities.mean(axis=0, keepdims=True)
+            arrays["positions"] = (np.asarray(keys) @ np.linalg.inv(atoms.cell.array).T * 10)[None]
+            meta["frames"] = [{"thickness_nm": spec.thickness_nm, "angle_deg": 0.}]
+        if not all(np.isfinite(a).all() for a in arrays.values()):
+            raise ValueError("Calculation produced nonfinite values; review numerical settings.")
+    meta["elapsed_seconds"] = round(time.monotonic() - start, 3)
+    meta["warnings"] = list(dict.fromkeys(meta["warnings"]))
+    meta["prepared_only"] = prepare_only
+    return meta, arrays
+
+
+def project_bytes(spec: SimulationSpec, result: tuple[dict, dict] | None = None) -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("experiment.json", json.dumps({"format": PROJECT_FORMAT, "version": 1, "spec": asdict(spec)}, allow_nan=False))
+        if result:
+            meta, arrays = result
+            archive.writestr("result.json", json.dumps(meta, allow_nan=False))
+            binary = io.BytesIO()
+            np.savez_compressed(binary, **arrays)
+            archive.writestr("arrays.npz", binary.getvalue())
+    return out.getvalue()
+
+
+def read_project(data: bytes) -> tuple[SimulationSpec, tuple[dict, dict] | None]:
+    if len(data) > MAX_PROJECT_BYTES:
+        raise ValueError("Project exceeds the 256 MB import limit.")
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        if sum(i.file_size for i in archive.infolist()) > MAX_PROJECT_BYTES:
+            raise ValueError("Expanded project exceeds the import limit.")
+        info = json.loads(archive.read("experiment.json"))
+        if info.get("format") != PROJECT_FORMAT or info.get("version") != 1:
+            raise ValueError("Unsupported SAED project version.")
+        spec = SimulationSpec.from_dict(info["spec"])
+        result = None
+        if "result.json" in archive.namelist() and "arrays.npz" in archive.namelist():
+            meta = json.loads(archive.read("result.json"))
+            binary = archive.read("arrays.npz")
+            with zipfile.ZipFile(io.BytesIO(binary)) as inner:
+                if len(inner.infolist()) > 3 * MAX_FRAMES + 10 or sum(i.file_size for i in inner.infolist()) > MAX_PROJECT_BYTES:
+                    raise ValueError("Expanded numerical arrays exceed the import limit.")
+                # Check declared array shapes before NumPy allocates from untrusted headers.
+                for entry in inner.infolist():
+                    with inner.open(entry) as stream:
+                        version = np.lib.format.read_magic(stream)
+                        if version == (1, 0):
+                            shape, _order, dtype = np.lib.format.read_array_header_1_0(stream)
+                        elif version == (2, 0):
+                            shape, _order, dtype = np.lib.format.read_array_header_2_0(stream)
+                        else:
+                            raise ValueError("Unsupported numerical array format.")
+                        size = math.prod(shape) * dtype.itemsize
+                        if dtype.kind not in "fiu" or size > entry.file_size - stream.tell() or size > MAX_PROJECT_BYTES:
+                            raise ValueError("Invalid numerical array header.")
+            with np.load(io.BytesIO(binary), allow_pickle=False) as loaded:
+                arrays = {name: loaded[name] for name in loaded.files}
+            validate_result(meta, arrays)
+            result = meta, arrays
+    return spec, result
+
+
+def validate_result(meta, arrays):
+    SimulationSpec.from_dict(meta["spec"])
+    n = len(meta.get("frames", []))
+    if not 1 <= n <= MAX_FRAMES:
+        raise ValueError("Invalid result frame count.")
+    hkl = arrays.get("hkl", np.empty(0))
+    if hkl.ndim != 2 or hkl.shape[1] != 3 or not 1 <= len(hkl) <= 100000 or hkl.dtype.kind not in "iu":
+        raise ValueError("Invalid reflection indices.")
+    if arrays.get("intensities", np.empty(0)).shape != (n, len(hkl)) or arrays.get("positions", np.empty(0)).shape != (n, len(hkl), 3):
+        raise ValueError("Invalid diffraction result dimensions.")
+    for a in arrays.values():
+        if a.dtype.kind not in "fiu" or not np.isfinite(a).all():
+            raise ValueError("Numerical results must contain finite numeric arrays.")
+    preview = meta.get("preview", {})
+    points = np.asarray(preview.get("positions_nm"), dtype=float)
+    if points.ndim != 2 or points.shape[1] != 3 or not 1 <= len(points) <= MAX_ATOMS or not np.isfinite(points).all():
+        raise ValueError("Invalid specimen preview.")
+    colors = preview.get("colors", [])
+    if len(colors) != len(points) or any(not isinstance(c, str) or len(c) != 7 or not c.startswith("#") or any(v not in "0123456789abcdefABCDEF" for v in c[1:]) for c in colors):
+        raise ValueError("Invalid specimen preview colors.")
+    if "source_indices" in preview:
+        indices = np.asarray(preview["source_indices"])
+        if (indices.shape != (len(points),) or indices.dtype.kind not in "iu" or np.any(indices < 0)
+                or np.any(indices >= len(meta["spec"]["source"]["sites"]))):
+            raise ValueError("Invalid specimen preview source indices.")
+    if len(preview.get("symbols", [])) != len(points):
+        raise ValueError("Invalid specimen preview symbols.")
+    if "disordered" in preview:
+        counts = preview.get("element_counts")
+        expected = preview.get("expected_atom_count")
+        if (not isinstance(preview["disordered"], bool) or not isinstance(counts, dict)
+                or not isinstance(expected, (int, float)) or not math.isfinite(expected) or expected < 0
+                or any(not isinstance(n, (int, float)) or not math.isfinite(n) or n < 0 for n in counts.values())
+                or not math.isclose(sum(counts.values()), expected, rel_tol=1e-8, abs_tol=1e-8)):
+            raise ValueError("Invalid occupancy-weighted specimen counts.")
+    cell = np.asarray(preview.get("cell_nm"), dtype=float)
+    if cell.shape != (3, 3) or not np.isfinite(cell).all():
+        raise ValueError("Invalid preview cell.")
+    if "potential" in arrays and arrays["potential"].ndim != 2:
+        raise ValueError("Invalid potential projection.")
+    for i in range(n):
+        if not np.isfinite([meta["frames"][i]["thickness_nm"], meta["frames"][i]["angle_deg"]]).all():
+            raise ValueError("Invalid result frame coordinates.")
+        if f"pixels_{i}" in arrays:
+            if arrays[f"pixels_{i}"].shape != (len(arrays[f"qx_{i}"]), len(arrays[f"qy_{i}"])):
+                raise ValueError("Pixel coordinates do not match the diffraction image.")
+
+
+def reflection_csv(meta, arrays) -> bytes:
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["frame", "thickness_nm", "angle_deg", "h", "k", "l", "qx_nm^-1", "qy_nm^-1", "qz_nm^-1", "intensity"])
+    for i, frame in enumerate(meta["frames"]):
+        for hkl, position, intensity in zip(arrays["hkl"], arrays["positions"][i], arrays["intensities"][i]):
+            writer.writerow([i+1, frame["thickness_nm"], frame["angle_deg"], *hkl, *position, f"{intensity:.12g}"])
+    return out.getvalue().encode()
+
+
+def reproducible_script(spec):
+    # Uses the same adapter, whose input is a complete physical structure snapshot.
+    return ("import json\nimport numpy as np\nfrom CrysDiS_abtem_backend import SimulationSpec, simulate\n\n"
+            "settings = json.loads(" + repr(json.dumps(asdict(spec), allow_nan=False)) + ")\n"
+            "metadata, arrays = simulate(SimulationSpec.from_dict(settings), lambda stage, progress: print(stage))\n"
+            "np.savez_compressed('saed_results.npz', **arrays)\n"
+            "with open('saed_results.json', 'w') as f:\n    json.dump(metadata, f, indent=2)\n").encode()
+
+
+def write_json(path: Path, value):
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(value, allow_nan=False), encoding="utf-8")
+    os.replace(temp, path)
+
+
+def worker_main(folder: str | Path) -> None:
+    folder = Path(folder)
+    def report(stage, progress=0.):
+        write_json(folder / "status.json", {"state": "running", "stage": stage, "progress": float(progress)})
+    try:
+        request = json.loads((folder / "request.json").read_text())
+        report("Loading abTEM")
+        meta, arrays = simulate(SimulationSpec.from_dict(request["spec"]), report, request.get("prepare_only", False))
+        np.savez_compressed(folder / "arrays.npz", **arrays)
+        write_json(folder / "result.json", meta)
+        write_json(folder / "status.json", {"state": "complete", "stage": "Complete", "progress": 1.})
+    except Exception as exc:
+        (folder / "traceback.txt").write_text(traceback.format_exc())
+        write_json(folder / "status.json", {"state": "error", "stage": str(exc), "progress": 0.})
+
+
+if __name__ == "__main__":
+    worker_main(sys.argv[1])

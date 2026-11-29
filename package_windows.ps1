@@ -21,6 +21,14 @@ $PyInstallerArgs = @(
     "--collect-data", "periodictable"
 )
 
+$HasAbtem = & $Python -c 'import importlib.util; print(int(importlib.util.find_spec("abtem") is not None))'
+if ($HasAbtem -eq "1") {
+    $PyInstallerArgs += @(
+        "--collect-all", "abtem", "--collect-data", "ase", "--collect-data", "dask",
+        "--copy-metadata", "abtem", "--copy-metadata", "ase", "--copy-metadata", "numpy"
+    )
+}
+
 if (Test-Path $CondaLibraryBin) {
     $PyInstallerArgs += @(
         "--paths", $CondaLibraryBin,
