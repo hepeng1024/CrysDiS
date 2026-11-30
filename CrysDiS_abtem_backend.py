@@ -28,6 +28,8 @@ MAX_ATOMS = 10_000_000
 MAX_FRAMES = 101
 MAX_WORKERS = 16
 MAX_MEMORY_MB = 10240
+MAX_CELL_SEARCH = 100
+MAX_AFFINE_PERCENT = 100
 AFFINE_NUMERICAL_TOLERANCE_PERCENT = 1e-4
 AFFINE_COMPARISON_EPS_PERCENT = 1e-7
 
@@ -52,8 +54,8 @@ class SimulationSpec:
     sampling_angstrom: float = .1
     slice_angstrom: float = 1.
     projection: str = "finite"
-    repeat_x: int = 2
-    repeat_y: int = 2
+    repeat_x: int = 3
+    repeat_y: int = 3
     max_repetitions: int = 6
     allow_transform: bool = False
     max_transform_percent: float = .5
@@ -68,10 +70,10 @@ class SimulationSpec:
     seed: int = 42
     # Retain old project values; occupancy handling is now automatic for both solvers.
     occupancy_mode: str = "auto"
-    workers: int = 2
+    workers: int = 4
     precision: str = "float64"
     max_beams: int = 1200
-    memory_mb: int = 1024
+    memory_mb: int = 4096
 
     @classmethod
     def from_dict(cls, values: dict) -> "SimulationSpec":
@@ -95,14 +97,14 @@ class SimulationSpec:
         bounds = {"voltage_kv": (20, 1000), "thickness_nm": (.01, 1000), "sampling_angstrom": (.02, 1),
                   "slice_angstrom": (.05, 10), "max_angle_mrad": (1, 250), "g_max_inv_nm": (1, 100),
                   "sg_max_inv_nm": (.001, 10), "sigma_angstrom": (0, 1), "precession_mrad": (0, 100),
-                  "max_transform_percent": (0, 5), "roll_deg": (-3600, 3600)}
+                  "max_transform_percent": (0, MAX_AFFINE_PERCENT), "roll_deg": (-3600, 3600)}
         for key, (low, high) in bounds.items():
             value = float(getattr(self, key))
             if not math.isfinite(value) or not low <= value <= high:
                 raise ValueError(f"{key.replace('_', ' ')} must be between {low} and {high}.")
             setattr(self, key, value)
         for key, low, high in (("series_count", 2, MAX_FRAMES), ("precession_steps", 3, 180),
-                               ("repeat_x", 1, 20), ("repeat_y", 1, 20), ("max_repetitions", 1, 12),
+                               ("repeat_x", 1, 20), ("repeat_y", 1, 20), ("max_repetitions", 1, MAX_CELL_SEARCH),
                                ("configurations", 1, 128), ("seed", 0, 2**31-1), ("workers", 1, MAX_WORKERS),
                                ("max_beams", 10, 6000), ("memory_mb", 128, MAX_MEMORY_MB)):
             value = float(getattr(self, key))
@@ -211,7 +213,7 @@ def site_component_indices(source):
     return [groups[site_key(site["fractional"])] for site in source["sites"]]
 
 
-def prepare_multislice(spec: SimulationSpec, atoms):
+def prepare_multislice(spec: SimulationSpec, atoms, *, include_geometry=False):
     import abtem
     from ase import Atoms
     groups = chemical_groups(spec)
@@ -236,10 +238,17 @@ def prepare_multislice(spec: SimulationSpec, atoms):
     change = float(np.max(np.abs(affine - np.eye(3))) * 100)
     allowed = spec.max_transform_percent if spec.allow_transform else AFFINE_NUMERICAL_TOLERANCE_PERCENT
     if change > allowed + AFFINE_COMPARISON_EPS_PERCENT:
-        raise ValueError(f"Multislice preparation stopped: orthogonalization requires a {change:.4g}% affine adjustment "
-                         f"(strain/rotation), above the allowed {allowed:.4g}%. Increase Cell search limit, choose a "
-                         "commensurate orientation, enable Allow cell adjustment with sufficient Affine tolerance, "
-                         "or select Bloch waves. No simulation was run for this specimen orientation.")
+        if not spec.allow_transform:
+            reason = (f"Allow cell adjustment is unchecked, but this orientation requires a {change:.4g}% "
+                      "affine adjustment (strain/rotation). Affine tolerance is not used while adjustment is disabled. "
+                      "Enable Allow cell adjustment with sufficient Affine tolerance only if this deformation is acceptable")
+        else:
+            reason = (f"this orientation requires a {change:.4g}% affine adjustment (strain/rotation), "
+                      f"above the selected Affine tolerance of {allowed:.4g}%. "
+                      "Increase Affine tolerance only if this deformation is acceptable")
+        raise ValueError(f"Multislice preparation stopped: {reason}, or increase Cell search limit, "
+                         "choose a commensurate orientation, or select Bloch waves. "
+                         "No simulation was run for this specimen orientation.")
     target = (spec.series_stop if spec.experiment == "thickness" else spec.thickness_nm) * 10
     nz = max(1, math.ceil(target / orthogonal.cell[2, 2]))
     if len(orthogonal) * spec.repeat_x * spec.repeat_y * nz > MAX_ATOMS:
@@ -251,18 +260,24 @@ def prepare_multislice(spec: SimulationSpec, atoms):
         raise ValueError("The selected slab contains no atoms.")
     grid = np.ceil(slab.cell.lengths()[:2] / spec.sampling_angstrom).astype(int)
     slices = math.ceil(target / spec.slice_angstrom)
-    if max(grid) > 2048 or slices > 20000:
+    if max(grid) > 4096 or slices > 20000:
         raise ValueError(f"Requested grid/slices are too large ({grid.tolist()}, {slices} slices). Use coarser sampling or a smaller slab.")
     memory = int(np.prod(grid)) * (16 if spec.precision == "float64" else 8) * 16 * spec.workers
     if memory > spec.memory_mb * 1024**2:
-        raise ValueError("Estimated multislice working memory exceeds the selected budget. Reduce sampling density or CPU workers.")
-    return slab, atoms.cell.array @ affine, populations, {
+        raise ValueError(f"Estimated multislice working memory {memory / 1024**2:.0f} MB exceeds the "
+                         f"{spec.memory_mb} MB budget (grid {grid[0]} x {grid[1]}, {spec.workers} CPU workers). "
+                         "Increase XY sampling for a coarser grid, decrease Repeat x/y or CPU workers, "
+                         "or raise Memory budget only if sufficient RAM is available.")
+    details = {
         "affine_adjustment_percent": change, "affine_matrix": affine.tolist(), "grid": grid.tolist(),
         "oriented_cell_nm": (atoms.cell.array / 10).tolist(),
         "orthogonal_cell_nm": (orthogonal.cell.array / 10).tolist(),
         "slab_cell_nm": (slab.cell.array / 10).tolist(),
         "slices": slices, "working_memory_estimate_mb": round(memory / 1024**2, 1), "disordered": disordered,
         "configurations": spec.configurations if spec.thermal or disordered else 1}
+    if include_geometry:
+        details["repeat_preview"] = preview_atoms(orthogonal, spec.source)
+    return slab, atoms.cell.array @ affine, populations, details
 
 
 def sigmas_for(spec, atoms):
@@ -336,6 +351,37 @@ def preview_atoms(atoms, source=None, merge_sites=False) -> dict:
     return preview
 
 
+def specimen_frame_meta(meta, index):
+    """Rebuild a saved prepared geometry, without an orthogonal-cell search or simulation."""
+    from ase import Atoms
+    frame = meta["specimen_frames"][index]
+    geometry = meta["specimen_geometries"][frame["geometry"]]
+    preview = geometry["preview"]
+    details = dict(geometry["preflight"])
+    if meta["method"] == "multislice":
+        repeat = Atoms(preview["symbols"], positions=np.asarray(preview["positions_nm"]) * 10,
+                       cell=np.asarray(preview["cell_nm"]) * 10, pbc=True)
+        repeat.set_array("source_index", np.asarray(preview["source_indices"], dtype=int))
+        thickness = frame["thickness_nm"] * 10
+        repeats = (*geometry["repeat_xy"], max(1, math.ceil((thickness - 1e-7) / repeat.cell[2, 2])))
+        if len(repeat) * math.prod(repeats) > MAX_ATOMS:
+            raise ValueError("Saved specimen geometry exceeds the atom limit.")
+        slab = repeat * repeats
+        slab = slab[slab.positions[:, 2] < thickness - 1e-7]
+        slab.cell[2, 2] = thickness
+        preview = preview_atoms(slab, meta["spec"]["source"])
+        details["slab_cell_nm"] = preview["cell_nm"]
+        full_thickness = geometry["preflight"]["slab_cell_nm"][2][2]
+        details["slices"] = round(frame["thickness_nm"] / full_thickness * geometry["preflight"]["slices"])
+    result = dict(meta, preview=preview, preview_preflight=details, preview_angle_deg=frame["angle_deg"],
+                  preview_thickness_nm=frame["thickness_nm"])
+    counts = meta.get("configuration_atom_counts")
+    if counts:
+        orientation = frame["geometry"] if meta["spec"]["experiment"] == "rotation" else 0
+        result["configuration_atom_counts"] = [counts[orientation]]
+    return result
+
+
 def simulate(spec: SimulationSpec, report: Callable = lambda *a, **k: None, prepare_only=False) -> tuple[dict, dict]:
     import abtem
     import dask
@@ -358,6 +404,10 @@ def _simulate(spec, report, prepare_only):
     meta = {"spec": asdict(spec), "versions": {p: importlib.metadata.version(p) for p in ("abtem", "ase", "numpy")},
             "warnings": [], "frames": [], "method": spec.method, "preview": preview_atoms(atoms, spec.source, merge_sites=True)}
     arrays: dict[str, np.ndarray] = {}
+    inspect_series = not prepare_only and (spec.experiment in {"rotation", "thickness"} or
+                                          spec.experiment == "precession" and spec.method == "bloch")
+    if inspect_series:
+        meta.update(specimen_geometries=[], specimen_frames=[])
     if spec.experiment == "rotation":
         angles = np.linspace(spec.series_start, spec.series_stop, spec.series_count)
     elif spec.experiment == "precession":
@@ -403,15 +453,23 @@ def _simulate(spec, report, prepare_only):
             meta["occupancy_summary"] = "Bloch waves uses the occupancy-weighted periodic potential; no chemical configurations are sampled."
             if prepare_only:
                 break
+            if inspect_series:
+                geometry_index = len(meta["specimen_geometries"])
+                meta["specimen_geometries"].append(dict(preview=preview_atoms(oriented, spec.source, merge_sites=True),
+                                                        preflight=meta["preflight"]))
             report(f"Bloch waves: {len(bw)} beams, orientation {angle_index+1}/{len(angles)}", angle_index / len(angles))
             result = bw.calculate_diffraction_patterns(thicknesses).compute()
             values = np.asarray(result.array).reshape((len(thicknesses), -1))
             coords = np.asarray(result.positions).reshape((-1, len(result.miller_indices), 3))
             for ti, thickness in enumerate(thicknesses):
+                if inspect_series:
+                    meta["specimen_frames"].append(dict(geometry=geometry_index, thickness_nm=float(thickness / 10),
+                        angle_deg=float(angle), result_frame=0 if spec.experiment == "precession" else len(records)))
                 records.append((result.miller_indices, values[ti], coords[min(ti, len(coords)-1)]))
                 meta["frames"].append({"thickness_nm": float(thickness / 10), "angle_deg": float(angle)})
         else:
-            slab, reference_cell, populations, details = prepare_multislice(spec, oriented)
+            slab, reference_cell, populations, details = prepare_multislice(spec, oriented, include_geometry=inspect_series)
+            repeat_preview = details.pop("repeat_preview", None)
             meta["preflight"] = details
             if angle_index == 0:
                 meta["preview"] = preview_atoms(slab, spec.source)
@@ -432,6 +490,10 @@ def _simulate(spec, report, prepare_only):
                 meta["occupancy_summary"] = "Fully occupied ordered sites; thermal displacements off. Multislice runs once per orientation."
             if prepare_only:
                 break
+            if inspect_series:
+                geometry_index = len(meta["specimen_geometries"])
+                meta["specimen_geometries"].append(dict(preview=repeat_preview, preflight=details,
+                                                        repeat_xy=[spec.repeat_x, spec.repeat_y]))
             nslices = details["slices"]
             selected = tuple(sorted({int(round(t / (slab.cell[2, 2] / nslices))) - 1 for t in thicknesses}))
             # Exit indices -1 and n-1 mean the entrance and the exit of slice n.
@@ -439,7 +501,11 @@ def _simulate(spec, report, prepare_only):
             output_bytes = int(np.prod(details["grid"])) * 8 * stored_frames
             working_bytes = details["working_memory_estimate_mb"] * 1024**2
             if working_bytes + 2 * output_bytes > spec.memory_mb * 1024**2:
-                raise ValueError("The requested detector series exceeds the memory budget. Reduce series points, grid size, or lateral repetitions.")
+                raise ValueError(f"Estimated multislice workspace plus detector output "
+                                 f"{(working_bytes + 2 * output_bytes) / 1024**2:.0f} MB exceeds the "
+                                 f"{spec.memory_mb} MB budget. Increase XY sampling for a coarser grid, "
+                                 "decrease Repeat x/y, CPU workers or series points, or raise Memory budget "
+                                 "only if sufficient RAM is available.")
             total = None
             atom_counts = []
             for ci in range(nconfigs):
@@ -472,6 +538,9 @@ def _simulate(spec, report, prepare_only):
             coords = np.asarray(indexed.positions).reshape((-1, len(indexed.miller_indices), 3))
             for ti, thickness in enumerate(actual_t):
                 frame = len(meta["frames"])
+                if inspect_series:
+                    meta["specimen_frames"].append(dict(geometry=geometry_index, thickness_nm=float(thickness / 10),
+                                                         angle_deg=float(angle), result_frame=frame))
                 if spec.experiment == "precession":
                     contribution = np.asarray(patterns[ti], dtype=float) / len(angles)
                     if "pixels_0" in arrays:
@@ -585,7 +654,54 @@ def validate_result(meta, arrays):
     for a in arrays.values():
         if a.dtype.kind not in "fiu" or not np.isfinite(a).all():
             raise ValueError("Numerical results must contain finite numeric arrays.")
-    preview = meta.get("preview", {})
+    validate_preview(meta.get("preview", {}), meta["spec"]["source"])
+    geometries, frames = meta.get("specimen_geometries"), meta.get("specimen_frames")
+    if geometries is not None or frames is not None:
+        precession = meta["spec"]["experiment"] == "precession"
+        expected = meta["spec"]["precession_steps"] if precession else n
+        if not isinstance(geometries, list) or not 1 <= len(geometries) <= expected or not isinstance(frames, list) or len(frames) != expected:
+            raise ValueError("Invalid specimen series dimensions.")
+        for geometry in geometries:
+            validate_preview(geometry["preview"], meta["spec"]["source"])
+            cell = np.asarray(geometry["preview"]["cell_nm"])
+            if np.linalg.det(cell) <= 0:
+                raise ValueError("Invalid specimen series cell.")
+            if meta["method"] == "multislice":
+                repeats = geometry.get("repeat_xy", [])
+                if (len(repeats) != 2 or any(type(r) is not int or not 1 <= r <= 20 for r in repeats)
+                        or "source_indices" not in geometry["preview"]
+                        or not np.allclose(cell, np.diag(np.diag(cell))) or np.any(np.diag(cell) <= 0)):
+                    raise ValueError("Invalid specimen repeat geometry.")
+        for i, frame in enumerate(frames):
+            gi, ri = frame.get("geometry"), frame.get("result_frame")
+            if type(gi) is not int or not 0 <= gi < len(geometries) or ri != (0 if precession else i):
+                raise ValueError("Invalid specimen frame mapping.")
+            t, angle = frame["thickness_nm"], frame["angle_deg"]
+            if not np.isfinite([t, angle]).all() or not 0 <= t <= 1000:
+                raise ValueError("Invalid specimen frame coordinates.")
+            if not precession and (t != meta["frames"][i]["thickness_nm"] or angle != meta["frames"][i]["angle_deg"]):
+                raise ValueError("Specimen and diffraction frames do not match.")
+            geometry = geometries[gi]
+            if meta["method"] == "multislice":
+                preview = geometry["preview"]
+                count = len(preview["symbols"]) * math.prod(geometry["repeat_xy"]) * max(1, math.ceil((t - 1e-8) / preview["cell_nm"][2][2]))
+                if count > MAX_ATOMS:
+                    raise ValueError("Saved specimen geometry exceeds the atom limit.")
+                details = geometry["preflight"]
+                full_t = details["slab_cell_nm"][2][2]
+                if not np.isfinite(full_t) or full_t <= 0 or t > full_t + 1e-7:
+                    raise ValueError("Invalid prepared specimen thickness.")
+    if "potential" in arrays and arrays["potential"].ndim != 2:
+        raise ValueError("Invalid potential projection.")
+    for i in range(n):
+        if not np.isfinite([meta["frames"][i]["thickness_nm"], meta["frames"][i]["angle_deg"]]).all():
+            raise ValueError("Invalid result frame coordinates.")
+        if f"pixels_{i}" in arrays:
+            if arrays[f"pixels_{i}"].shape != (len(arrays[f"qx_{i}"]), len(arrays[f"qy_{i}"])):
+                raise ValueError("Pixel coordinates do not match the diffraction image.")
+
+
+def validate_preview(preview, source):
     points = np.asarray(preview.get("positions_nm"), dtype=float)
     if points.ndim != 2 or points.shape[1] != 3 or not 1 <= len(points) <= MAX_ATOMS or not np.isfinite(points).all():
         raise ValueError("Invalid specimen preview.")
@@ -595,7 +711,7 @@ def validate_result(meta, arrays):
     if "source_indices" in preview:
         indices = np.asarray(preview["source_indices"])
         if (indices.shape != (len(points),) or indices.dtype.kind not in "iu" or np.any(indices < 0)
-                or np.any(indices >= len(meta["spec"]["source"]["sites"]))):
+                or np.any(indices >= len(source["sites"]))):
             raise ValueError("Invalid specimen preview source indices.")
     if len(preview.get("symbols", [])) != len(points):
         raise ValueError("Invalid specimen preview symbols.")
@@ -610,14 +726,6 @@ def validate_result(meta, arrays):
     cell = np.asarray(preview.get("cell_nm"), dtype=float)
     if cell.shape != (3, 3) or not np.isfinite(cell).all():
         raise ValueError("Invalid preview cell.")
-    if "potential" in arrays and arrays["potential"].ndim != 2:
-        raise ValueError("Invalid potential projection.")
-    for i in range(n):
-        if not np.isfinite([meta["frames"][i]["thickness_nm"], meta["frames"][i]["angle_deg"]]).all():
-            raise ValueError("Invalid result frame coordinates.")
-        if f"pixels_{i}" in arrays:
-            if arrays[f"pixels_{i}"].shape != (len(arrays[f"qx_{i}"]), len(arrays[f"qy_{i}"])):
-                raise ValueError("Pixel coordinates do not match the diffraction image.")
 
 
 def reflection_csv(meta, arrays) -> bytes:

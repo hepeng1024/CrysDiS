@@ -8527,6 +8527,9 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
             if combo_ids:
                 self.refresh_combo_panels_for_sources(combo_ids)
             if panel_id is None:
+                workspace = getattr(self, "dynamical_workspace", None)
+                if workspace is not None:
+                    workspace.refresh_specimen_background()
                 editor = self.display_settings_editor
                 if editor is not None and editor.panel_id is None:
                     loading, editor.loading = editor.loading, True

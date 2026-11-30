@@ -15,12 +15,14 @@ import tempfile
 import threading
 import time
 import weakref
+import zipfile
 from dataclasses import asdict
 from itertools import product
 from pathlib import Path
 
 import numpy as np
 import plotly.graph_objects as go
+from plotly.colors import get_colorscale, unlabel_rgb
 from nicegui import app, ui
 
 import CrysDiS_abtem_backend as backend
@@ -29,6 +31,14 @@ _JOB_SLOT = threading.BoundedSemaphore(1)
 _JOBS = weakref.WeakSet()
 AFFINE_DISPLAY_ZERO = 1e-12
 SINGLE_COLOR_DEFAULT = "#60D0C0"
+LARGE_PREVIEW_ATOMS = 1_000_000
+MAX_SPECIMEN_EXPORT_EDGE = 4096
+DIFFRACTION_COLOR_SCALES = {"default": "Default", **{name: name for name in (
+    "Viridis", "Magma", "Cividis", "Inferno", "Plasma", "Turbo", "Gray", "Hot", "Blues", "Greens", "Ice", "Thermal")}}
+
+
+class ImageExportCancelled(Exception):
+    pass
 
 
 def specimen_atom_batch(group_id, positions, colors, sectors, radius):
@@ -92,26 +102,31 @@ class SpecimenScene(ui.scene):
                 const canvas = document.createElement('canvas');
                 canvas.width = canvas.height = 128;
                 const ctx = canvas.getContext('2d');
-                ctx.font = 'bold 96px sans-serif';
-                ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-                ctx.strokeStyle = scene.backgroundColor; ctx.lineWidth = 10;
-                ctx.strokeText(name, 64, 64);
-                ctx.fillStyle = color; ctx.fillText(name, 64, 64);
                 const texture = new THREE.CanvasTexture(canvas);
                 texture.colorSpace = THREE.SRGBColorSpace;
+                const setBackground = background => {{
+                    ctx.clearRect(0, 0, 128, 128);
+                    ctx.font = 'bold 96px sans-serif';
+                    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+                    if (background !== null) {{
+                        ctx.strokeStyle = background; ctx.lineWidth = 10;
+                        ctx.strokeText(name, 64, 64);
+                    }}
+                    ctx.fillStyle = color; ctx.fillText(name, 64, 64);
+                    texture.needsUpdate = true;
+                }};
+                setBackground(scene.backgroundColor);
                 const label = new THREE.Sprite(new THREE.SpriteMaterial({{map:texture, depthTest:false}}));
                 label.position.copy(dir).multiplyScalar(1.3);
                 label.scale.set(.65, .65, 1);
                 label.renderOrder = 1;
                 axes.add(label);
-                labels.push({{label, dir}});
+                labels.push({{label, dir, setBackground}});
             }}
             const originalRender = renderer.render;
             const viewport = new THREE.Vector4(), scissor = new THREE.Vector4(), size = new THREE.Vector2();
             const right = new THREE.Vector3(), up = new THREE.Vector3(), projected = new THREE.Vector3();
-            renderer.render = function(model, view) {{
-                originalRender.call(this, model, view);
-                if (model !== scene.scene || !scene.$el.isConnected || !scene.$el.getClientRects().length) return;
+            const drawAxes = (view, width, height, scale=1) => {{
                 camera.quaternion.copy(view.quaternion);
                 camera.position.set(0,0,5).applyQuaternion(view.quaternion);
                 camera.updateMatrixWorld();
@@ -123,20 +138,35 @@ class SpecimenScene(ui.scene):
                     if (Math.hypot(projected.x, projected.y) < .12)
                         label.position.addScaledVector(right, -.3).addScaledVector(up, -.3);
                 }}
-                this.getViewport(viewport); this.getScissor(scissor); this.getSize(size);
-                const scissorTest = this.getScissorTest(), autoClear = this.autoClear;
-                const edge = Math.min(128, size.x - 16, size.y - 16);
+                renderer.getViewport(viewport); renderer.getScissor(scissor);
+                const scissorTest = renderer.getScissorTest(), autoClear = renderer.autoClear;
+                const edge = Math.min(128 * scale, width - 16 * scale, height - 16 * scale);
                 if (edge <= 0) return;
+                const ratio = renderer.getPixelRatio();
                 try {{
-                    this.autoClear = false;
-                    this.setViewport(8, 8, edge, edge);
-                    this.setScissor(8, 8, edge, edge); this.setScissorTest(true);
-                    this.clearDepth();
-                    originalRender.call(this, axes, camera);
+                    renderer.autoClear = false;
+                    renderer.setViewport(8*scale/ratio, 8*scale/ratio, edge/ratio, edge/ratio);
+                    renderer.setScissor(8*scale/ratio, 8*scale/ratio, edge/ratio, edge/ratio);
+                    renderer.setScissorTest(true);
+                    renderer.clearDepth();
+                    originalRender.call(renderer, axes, camera);
                 }} finally {{
-                    this.setViewport(viewport); this.setScissor(scissor);
-                    this.setScissorTest(scissorTest); this.autoClear = autoClear;
+                    renderer.setViewport(viewport); renderer.setScissor(scissor);
+                    renderer.setScissorTest(scissorTest); renderer.autoClear = autoClear;
                 }}
+            }};
+            renderer.render = function(model, view) {{
+                originalRender.call(this, model, view);
+                if (scene.saedExporting || model !== scene.scene || !scene.$el.isConnected ||
+                    !scene.$el.getClientRects().length) return;
+                this.getSize(size);
+                if (size.x > 0 && size.y > 0 && view.projectionMatrix.elements.every(Number.isFinite)) {{
+                    scene.saedLastCamera ??= view.clone();
+                    scene.saedLastCamera.copy(view);
+                    scene.saedLastSize = size.clone();
+                }}
+                const ratio = this.getPixelRatio();
+                drawAxes(view, size.x * ratio, size.y * ratio, ratio);
             }};
             const cleanup = new MutationObserver(() => {{
                 // Quasar caches tab contents by detaching them without unmounting.
@@ -152,8 +182,151 @@ class SpecimenScene(ui.scene):
                 axes.clear(); cleanup.disconnect(); scene.saedAxes = null;
             }});
             cleanup.observe(document.body, {{childList:true, subtree:true}});
-            scene.saedAxes = {{scene:axes, camera, size:128}};
+            scene.saedAxes = {{scene:axes, camera, size:128, draw:drawAxes,
+                setBackground: color => labels.forEach(item => item.setBackground(color))}};
         """)
+
+    async def wait_ready(self):
+        batch_id = self.atom_batch["id"] if self.atom_batch else None
+        ready = await ui.run_javascript(f"""
+            const scene = getElement({self.id}), ids = {json.dumps(list(self.objects))};
+            const batch = {json.dumps(batch_id)}, start = performance.now();
+            while (!scene?.is_initialized || !ids.every(id => scene.objects.has(id)) ||
+                   (batch && !scene.objects.get(batch)?.userData.saedAtoms) || scene.camera_tween?.isPlaying()) {{
+                if (performance.now()-start > 20000) return false;
+                await new Promise(resolve => setTimeout(resolve, 20));
+            }}
+            return true;
+        """, timeout=25)
+        if not ready:
+            raise ValueError("The specimen view did not finish updating. Open Specimen and try again.")
+
+    async def save_export_view(self):
+        await self.wait_ready()
+        return await ui.run_javascript(f"""
+            const scene = getElement({self.id});
+            scene.saedSavedExportView = {{camera:scene.camera.clone(), target:scene.controls.target.clone(),
+                lookAt:scene.look_at.clone(), fit:scene.saedViewFit, pending:scene.saedFitPending,
+                lastCamera:scene.saedLastCamera?.clone(), lastSize:scene.saedLastSize?.clone()}};
+            return {{position:scene.camera.position.toArray(), up:scene.camera.up.toArray(),
+                     target:scene.controls.target.toArray()}};
+        """)
+
+    async def restore_export_view(self):
+        await self.wait_ready()
+        await ui.run_javascript(f"""
+            const scene = getElement({self.id}), saved = scene.saedSavedExportView;
+            if (!saved) return;
+            scene.camera_tween?.stop();
+            scene.controls.target.copy(saved.target);
+            scene.look_at.copy(saved.lookAt);
+            scene.camera.copy(saved.camera);
+            scene.saedViewFit = saved.fit; scene.saedFitPending = saved.pending;
+            scene.saedLastCamera = saved.lastCamera; scene.saedLastSize = saved.lastSize;
+            delete scene.saedSavedExportView;
+        """)
+
+    async def png(self, dpi, background, transparent=False, hide_axes=False):
+        """Render the existing GPU scene offscreen; never duplicate the atomic model."""
+        from PIL import Image
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", background):
+            raise ValueError("Specimen background must be a six-digit hex color, such as #FFFFFF.")
+        if not 72 <= dpi <= 1200:
+            raise ValueError("Image quality must be 72 to 1200 dpi.")
+        await self.wait_ready()
+        options = dict(edge=round(6*dpi), background=background, transparent=bool(transparent), hideAxes=bool(hide_axes))
+        result = await ui.run_javascript(f"""
+            const {{default: SceneLib}} = await import('nicegui-scene');
+            const {{THREE}} = SceneLib;
+            const scene = getElement({self.id}), opts = {json.dumps(options)};
+            if (!scene?.renderer || !scene.camera || !scene.is_initialized)
+                return {{error:'The specimen renderer is not ready. Open Specimen and try again.'}};
+            const renderer = scene.renderer, gl = renderer.getContext();
+            if (gl.isContextLost()) return {{error:'WebGL context lost. Reload the specimen before exporting.'}};
+            const limit = Math.min({MAX_SPECIMEN_EXPORT_EDGE}, renderer.capabilities.maxTextureSize,
+                gl.getParameter(gl.MAX_RENDERBUFFER_SIZE), ...gl.getParameter(gl.MAX_VIEWPORT_DIMS));
+            if (opts.edge > limit) return {{error:`Specimen export supports at most ${{limit}} pixels per side; reduce Image quality to ${{Math.floor(limit/6)}} dpi or less.`}};
+            const size = scene.saedLastSize || renderer.getSize(new THREE.Vector2());
+            let view = scene.camera.clone();
+            if (!view.projectionMatrix.elements.every(Number.isFinite))
+                view = scene.saedLastCamera?.clone() || view;
+            if (scene.saedFitPending) {{
+                const fit = scene.saedViewFit;
+                if (!fit) return {{error:'Open Specimen once to initialize its viewing angle.'}};
+                const aspect = size.x > 0 && size.y > 0 ? size.x/size.y : 1;
+                view = new THREE.OrthographicCamera(-aspect, aspect, 1, -1, scene.camera.near, scene.camera.far);
+                view.position.fromArray(fit.position); view.up.fromArray(fit.up);
+                view.lookAt(...fit.target);
+                view.zoom = Math.min(2*aspect/fit.width, 2/fit.height);
+                view.updateProjectionMatrix();
+            }}
+            const aspect = (view.right-view.left)/(view.top-view.bottom);
+            if (!(aspect > 0) || !Number.isFinite(aspect)) return {{error:'Invalid specimen view. Open Specimen and select a view shortcut.'}};
+            const width = Math.max(1, Math.round(opts.edge*Math.min(1, aspect)));
+            const height = Math.max(1, Math.round(opts.edge/Math.max(1, aspect)));
+            const target = new THREE.WebGLRenderTarget(width, height, {{
+                depthBuffer:true, samples:Math.min(4, renderer.capabilities.maxSamples),
+                colorSpace:renderer.outputColorSpace
+            }});
+            const oldTarget = renderer.getRenderTarget(), oldColor = renderer.getClearColor(new THREE.Color());
+            const oldAlpha = renderer.getClearAlpha(), oldAutoClear = renderer.autoClear;
+            const oldViewport = renderer.getViewport(new THREE.Vector4()), oldScissor = renderer.getScissor(new THREE.Vector4());
+            const oldScissorTest = renderer.getScissorTest(), oldCamera = scene.camera.clone();
+            try {{
+                scene.saedExporting = true;
+                // The instanced sphere shaders reference this camera's projection matrix.
+                scene.camera.copy(view);
+                renderer.autoClear = true;
+                renderer.setRenderTarget(target);
+                renderer.setClearColor(opts.transparent ? 0x000000 : opts.background, opts.transparent ? 0 : 1);
+                renderer.render(scene.scene, scene.camera);
+                if (!opts.hideAxes && scene.saedAxes) {{
+                    scene.saedAxes.setBackground(opts.transparent ? null : opts.background);
+                    scene.saedAxes.draw(scene.camera, width, height, height/Math.max(1,size.y || 600));
+                }}
+                const pixels = new Uint8Array(width*height*4);
+                renderer.readRenderTargetPixels(target, 0, 0, width, height, pixels);
+                const canvas = document.createElement('canvas'); canvas.width=width; canvas.height=height;
+                const context = canvas.getContext('2d'), image = context.createImageData(width, height);
+                const linear = c => c <= 0.04045 ? c/12.92 : ((c+0.055)/1.055)**2.4;
+                const srgb = c => c <= 0.0031308 ? 12.92*c : 1.055*c**(1/2.4)-0.055;
+                const srgbTarget = target.texture.colorSpace === THREE.SRGBColorSpace;
+                for (let y=0; y<height; y++) for (let x=0; x<width; x++) {{
+                    const src=4*((height-1-y)*width+x), dst=4*(y*width+x), alpha=pixels[src+3];
+                    for (let c=0; c<3; c++) {{
+                        let value = pixels[src+c]/255;
+                        // Multisample coverage is premultiplied in linear light, not sRGB.
+                        if (alpha > 0 && alpha < 255) value = srgbTarget
+                            ? srgb(Math.min(1, linear(value)*255/alpha))
+                            : Math.min(1, value*255/alpha);
+                        image.data[dst+c] = Math.round(255*value);
+                    }}
+                    image.data[dst+3]=alpha;
+                }}
+                context.putImageData(image,0,0);
+                return {{png:canvas.toDataURL('image/png')}};
+            }} catch (error) {{
+                return {{error:String(error.message || error)}};
+            }} finally {{
+                scene.camera.copy(oldCamera);
+                renderer.setRenderTarget(oldTarget);
+                renderer.setViewport(oldViewport); renderer.setScissor(oldScissor);
+                renderer.setScissorTest(oldScissorTest);
+                renderer.setClearColor(oldColor, oldAlpha); renderer.autoClear=oldAutoClear;
+                scene.saedAxes?.setBackground(scene.backgroundColor);
+                scene.saedExporting = false;
+                target.dispose();
+            }}
+        """, timeout=120)
+        if not isinstance(result, dict) or result.get("error"):
+            raise ValueError(result.get("error", "Specimen capture failed.") if isinstance(result, dict) else "Specimen capture failed.")
+        prefix = "data:image/png;base64,"
+        if not result.get("png", "").startswith(prefix):
+            raise ValueError("The specimen renderer did not return a PNG image.")
+        with Image.open(io.BytesIO(base64.b64decode(result["png"][len(prefix):], validate=True))) as image:
+            output = io.BytesIO()
+            image.save(output, format="PNG", dpi=(dpi, dpi))
+        return output.getvalue()
 
     def apply_atom_batch(self):
         if self.atom_batch is None and not self.atom_sectors:
@@ -390,8 +563,36 @@ def format_intensity(value):
     return f"{value:.3f}"
 
 
-def visible_reflections(arrays, frame, floor, direct=True, detector=False):
-    values = arrays["intensities"][frame]
+def direct_beam_reference(arrays, frame, detector=False):
+    """Return a safe display divisor, or None when the direct beam is unavailable."""
+    if detector:
+        values = arrays[f"pixels_{frame}"]
+        axes = [arrays[f"{key}_{frame}"] for key in ("qx", "qy")]
+        indices = [int(np.argmin(abs(axis))) for axis in axes]
+        if any(not np.isclose(axis[index], 0., atol=1e-10, rtol=0) for axis, index in zip(axes, indices)):
+            return None
+        reference = float(values[tuple(indices)])
+    else:
+        values = arrays["intensities"][frame]
+        indices = np.flatnonzero(np.all(arrays["hkl"] == 0, axis=1))
+        if len(indices) != 1:
+            return None
+        reference = float(values[indices[0]])
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        valid = reference > 0 and np.isfinite(reference) and np.isfinite(np.max(values, initial=0.) / reference)
+    return reference if valid else None
+
+
+def diffraction_colormap(name):
+    """Use the same Plotly color stops in PNG exports, including reversed scales."""
+    from matplotlib.colors import LinearSegmentedColormap
+    stops = [(position, tuple(v / 255 for v in unlabel_rgb(color)) if color.startswith("rgb") else color)
+             for position, color in get_colorscale(name)]
+    return LinearSegmentedColormap.from_list(name, stops, N=256)
+
+
+def visible_reflections(arrays, frame, floor, direct=True, detector=False, divisor=1.):
+    values = arrays["intensities"][frame] / divisor
     positions = arrays["positions"][frame]
     mask = values >= floor
     if not direct:
@@ -448,6 +649,8 @@ def rotated_specimen_view(points, camera, axis, angle, radius):
 def specimen_display_atoms(preview, periodic_axes):
     """Return display-only boundary copies and their original color/site indices."""
     points = np.asarray(preview["positions_nm"], dtype=float)
+    if not len(points):
+        return np.empty((0, 3)), np.empty(0, dtype=int)
     cell = np.asarray(preview["cell_nm"], dtype=float)
     fractional = np.linalg.solve(cell.T, points.T).T
     boundary = np.any(np.isclose(fractional, 0., atol=1e-8, rtol=0) |
@@ -501,13 +704,21 @@ class DynamicalWorkspace:
         self.job = None
         self.job_spec = None
         self.frame = 0
+        self.specimen_index = 0
+        self.specimen_series_meta = None
+        self.specimen_request = 0
+        self.specimen_frame_lock = asyncio.Lock()
         self.diagnostics = ""
         self.refreshing = False
         self.sections = {}
         self.section_values = {}
         self.specimen_views = {}
         self.specimen_fit_points = None
+        self.preview_dialog = None
+        self.preview_meta = None
         self.view_lock = asyncio.Lock()
+        self.exporting = False
+        self.export_cancelled = False
         self.available = importlib.util.find_spec("abtem") is not None
         self.client = ui.context.client
         self.client.on_delete(self.dispose)
@@ -557,7 +768,7 @@ class DynamicalWorkspace:
                         self.cancel_button.disable()
                         ui.space()
                         self.result_badge = ui.label("No calculation").classes("text-sm")
-                        self.export_button = ui.button("Export", icon="download", on_click=lambda: self.export_dialog.open()).props("outline dense")
+                        self.export_button = ui.button("Export", icon="download", on_click=self.open_export_dialog).props("outline dense")
                         self.export_button.disable()
                     self.progress = ui.linear_progress(value=0, show_value=False).classes("w-full")
                     self.status = ui.label("Ready").classes("saed-status text-sm")
@@ -591,8 +802,15 @@ class DynamicalWorkspace:
                                     button.disable()
                                     self.view_buttons.append(button)
                             self.specimen_info = ui.label(self.values["source"]["name"]).classes("text-sm mb-2")
-                            self.scene = SpecimenScene(grid=False, background_color="#101417", camera=ui.scene.orthographic_camera(size=7),
+                            self.show_preview_button = ui.button("Show specimen", icon="view_in_ar",
+                                on_click=lambda: self.render_specimen(self.preview_meta) if self.preview_meta else None).props("outline dense")
+                            self.show_preview_button.set_visibility(False)
+                            self.scene = SpecimenScene(grid=False, background_color=self.specimen_background(), camera=ui.scene.orthographic_camera(size=7),
                                                   fps=20).classes("saed-scene")
+                            self.specimen_slider = ui.slider(min=0, max=1, step=1, value=0,
+                                on_change=self.change_specimen_frame).props('aria-label="Specimen frame"').classes("w-full")
+                            self.specimen_slider.set_visibility(False)
+                            self.specimen_frame_label = ui.label("").classes("text-sm")
                             with ui.expansion("Prepared cell", icon="straighten").classes("w-full") as self.cell_details:
                                 self.cell_info = ui.label("").classes("text-sm whitespace-pre-wrap break-words")
                             self.cell_details.set_visibility(False)
@@ -602,11 +820,19 @@ class DynamicalWorkspace:
                                                            on_change=lambda _: self.render_result()).props("dense outlined").classes("w-48")
                                 self.scale = ui.select({"log": "Logarithmic", "sqrt": "Square root", "linear": "Linear"}, value="log", label="Contrast",
                                                        on_change=lambda _: self.render_result()).props("dense outlined").classes("w-36")
+                                self.color_scale = ui.select(DIFFRACTION_COLOR_SCALES, value="default", label="Color scale",
+                                    on_change=lambda _: self.render_result()).props("dense outlined").classes("w-40")
+                                self.reverse_scale = ui.checkbox("Reverse colors", on_change=lambda _: self.render_result())
+                            with ui.row().classes("w-full items-center gap-3"):
                                 self.floor = ui.number("Display floor", value=1e-8, min=1e-16, max=1.,
                                                        on_change=lambda _: self.render_result()).props("dense outlined step=any").classes("w-36")
                                 self.central = ui.checkbox("Direct beam", value=True, on_change=lambda _: self.render_result())
+                                self.normalize_direct = ui.checkbox("Normalize direct beam to 1", on_change=lambda _: self.render_result()).tooltip(
+                                    "Display I/I000 per frame, before contrast. Detector pixels use the central pixel; spots use the integrated (000) reflection. Raw data and curves are unchanged.")
                                 self.labels = ui.checkbox("Indices", on_change=lambda _: self.render_result()).tooltip(
                                     "Label indexed Bragg positions, including over detector pixels. Diffuse pixels do not have unique Miller indices.")
+                            self.normalization_note = ui.label("").classes("text-sm text-warning")
+                            self.normalization_note.set_visibility(False)
                             with ui.row().classes("w-full items-center gap-4") as self.single_color_controls:
                                 self.spot_color = ui.color_input("Spot color", value=SINGLE_COLOR_DEFAULT, preview=True,
                                                                 on_change=lambda _: self.render_result()).props("dense outlined").classes("w-48")
@@ -617,7 +843,8 @@ class DynamicalWorkspace:
                                     self.spot_size_scaling.tooltip("Zero gives equal spot diameters; one gives full intensity-dependent size variation. Brightness, the display floor, and calculated intensities are unchanged.")
                             self.single_color_controls.set_visibility(False)
                             self.pattern = ui.plotly(self.plot_data(self.empty_figure())).classes("saed-plot")
-                            self.frame_slider = ui.slider(min=0, max=1, step=1, value=0, on_change=self.change_frame).classes("w-full")
+                            self.frame_slider = ui.slider(min=0, max=1, step=1, value=0, on_change=self.change_frame).props('aria-label="Diffraction frame"').classes("w-full")
+                            self.frame_slider.set_visibility(False)
                             self.frame_label = ui.label("").classes("text-sm")
                         with ui.tab_panel("potential"):
                             self.potential_label = ui.label("No potential projection").classes("text-sm")
@@ -686,8 +913,10 @@ class DynamicalWorkspace:
                         self.number("repeat_y", "Repeat y", 1, 20, integer=True)
                         self.number("max_angle_mrad", "Detector semi-angle", 1, 250, "mrad", tip="Angular range from the direct beam to the detector edge along x/y. Increase it to record higher-angle spots; sufficiently fine XY sampling is also required. This is not the illumination convergence angle.")
                         self.select("projection", "Projection", {"finite": "Finite", "infinite": "Infinite"})
-                        self.number("max_repetitions", "Cell search limit", 1, 12, integer=True)
-                        self.number("max_transform_percent", "Affine tolerance", 0, 5, "%")
+                        self.number("max_repetitions", "Cell search limit", 1, backend.MAX_CELL_SEARCH, integer=True,
+                                    tip="Maximum lattice repetitions searched for an orthogonal cell, up to 100. Larger searches may reduce deformation but can require much more memory and produce very large cells.")
+                        self.number("max_transform_percent", "Affine tolerance", 0, backend.MAX_AFFINE_PERCENT, "%",
+                                    tip="Maximum permitted affine adjustment, used only when Allow cell adjustment is checked. Large values can substantially change the crystal and its diffraction; 100% is a limit, not a recommended setting.")
                         self.check("allow_transform", "Allow cell adjustment", "Enable this only to permit extra affine strain/rotation within the tolerance. Prepare shows the resulting cells and adjustment.")
             with self.section("Thermal & site disorder", "blur_on"):
                 with ui.element("div").classes("saed-fields"):
@@ -783,16 +1012,94 @@ class DynamicalWorkspace:
             ui.label("Open SAED project").classes("text-lg")
             ui.upload(on_upload=self.import_project, auto_upload=True, max_file_size=backend.MAX_PROJECT_BYTES).props('accept=".zip,.saed"').classes("w-full")
             ui.button("Cancel", on_click=self.project_dialog.close).props("flat")
-        with ui.dialog() as self.export_dialog, ui.card().classes("w-96 max-w-full"):
+        with ui.dialog() as self.export_dialog, ui.card().classes("w-[480px] max-w-full"):
             ui.label("Export result").classes("text-lg")
-            self.export_name = ui.input("File name base", value="saed").props("outlined dense").classes("w-full")
-            self.export_format = ui.select({"png": "Current diffraction image (PNG)", "csv": "All indexed intensities (CSV)",
-                                           "npz": "Raw numerical arrays (NPZ)", "project": "Experiment + result (ZIP)", "python": "Python recipe"},
-                                          value="png", label="Format").props("outlined dense").classes("w-full")
-            self.export_dpi = ui.number("Image quality", value=300, min=72, max=1200, step=1).props("outlined dense suffix=dpi").classes("w-full")
+            with ui.column().classes("w-full gap-4") as self.export_fields:
+                self.export_name = ui.input("File name base", value="saed").props("outlined dense").classes("w-full")
+                self.export_format_options = {"png": "Images (PNG)", "csv": "All indexed intensities (CSV)",
+                                               "npz": "Raw numerical arrays (NPZ)", "project": "Experiment + result (ZIP)", "python": "Python recipe"}
+                self.export_format = ui.select(self.export_format_options, value="png", label="Format").props("outlined dense").classes("w-full")
+                with ui.row().classes("w-full gap-3") as self.export_images:
+                    self.export_specimen = ui.checkbox("Specimen", value=False)
+                    self.export_diffraction = ui.checkbox("Diffraction", value=True)
+                    self.export_potential = ui.checkbox("Potential", value=False).tooltip("Available for multislice results with a saved projected potential.")
+                self.export_series = ui.checkbox("Download all series", value=False).tooltip(
+                    "Save each selected image series in its own ZIP. Images without a series, including Potential, remain single PNGs.")
+                self.export_dpi = ui.number("Image quality", value=300, min=72, max=1200, step=1).props("outlined dense suffix=dpi").classes("w-full")
+                with ui.column().classes("w-full gap-3") as self.export_plot_options:
+                    with ui.row().classes("w-full items-center no-wrap gap-3 text-primary"):
+                        ui.label("Diffraction & Potential").classes("text-sm whitespace-nowrap")
+                        ui.element("div").classes("grow").style("border-top: 1px dashed currentColor")
+                    self.export_hide_labels = ui.checkbox("Hide all labels", value=False)
+                with ui.column().classes("w-full gap-3") as self.export_specimen_options:
+                    with ui.row().classes("w-full items-center no-wrap gap-3 text-primary"):
+                        ui.label("Specimen").classes("text-sm whitespace-nowrap")
+                        ui.element("div").classes("grow").style("border-top: 1px dashed currentColor")
+                    self.export_transparent = ui.checkbox("Transparent specimen background", value=False)
+                    self.export_background = ui.color_input("Specimen background", value=self.specimen_background(), preview=True).props("outlined dense").classes("w-full")
+                    self.export_hide_axes = ui.checkbox("Hide axis markers", value=False)
+            for control in (self.export_format, self.export_specimen, self.export_diffraction, self.export_potential,
+                            self.export_transparent):
+                control.on_value_change(lambda _: self.update_export_controls())
+            self.export_progress = ui.label("").classes("text-sm")
+            self.export_progress.set_visibility(False)
             with ui.row().classes("w-full justify-end"):
-                ui.button("Cancel", on_click=self.export_dialog.close).props("flat")
-                ui.button("Save as", icon="save", on_click=self.export_result)
+                self.export_cancel = ui.button("Cancel", on_click=self.cancel_export).props("flat")
+                self.export_save = ui.button("Save as", icon="save", on_click=self.export_result)
+            self.update_export_controls()
+
+    def open_export_dialog(self):
+        if self.exporting:
+            return
+        self.export_format.set_options(self.export_format_options if self.result else {"png": "Images (PNG)"},
+                                       value=self.export_format.value if self.result else "png")
+        available = {"specimen": self.specimen_fit_points is not None, "diffraction": self.result is not None,
+                     "potential": self.result is not None and "potential" in self.result[1]}
+        for kind, enabled in available.items():
+            control = getattr(self, f"export_{kind}")
+            control.set_enabled(enabled)
+            if not enabled:
+                control.set_value(False)
+        if not any(getattr(self, f"export_{kind}").value for kind in available):
+            default = "diffraction" if available["diffraction"] else "specimen"
+            if available[default]:
+                getattr(self, f"export_{default}").set_value(True)
+        if not self.result and self.preview_meta:
+            self.export_name.set_value(self.safe_name(self.preview_meta["spec"]["source"]["name"]) + "_saed")
+        self.export_background.set_value(self.specimen_background())
+        self.update_export_controls()
+        self.export_dialog.open()
+
+    def update_export_controls(self):
+        images = self.export_format.value == "png"
+        self.export_images.set_visibility(images)
+        self.export_dpi.set_visibility(images)
+        self.export_hide_labels.set_visibility(images and (self.export_diffraction.value or self.export_potential.value))
+        self.export_plot_options.set_visibility(self.export_hide_labels.visible)
+        self.export_specimen_options.set_visibility(images and self.export_specimen.value)
+        self.export_background.set_enabled(not self.export_transparent.value)
+        has_series = any(self.export_frame_count(kind) > 1 for kind in ("specimen", "diffraction"))
+        self.export_series.set_visibility(images and has_series)
+        self.export_series.set_enabled(any(getattr(self, f"export_{kind}").value and self.export_frame_count(kind) > 1
+                                          for kind in ("specimen", "diffraction")))
+        if not has_series:
+            self.export_series.set_value(False)
+        self.export_cancel.set_text("Cancel export" if self.exporting else "Cancel")
+        self.export_save.set_enabled(not self.exporting and (not images or any(
+            control.value for control in (self.export_specimen, self.export_diffraction, self.export_potential))))
+
+    def export_frame_count(self, kind):
+        if not self.result:
+            return 1
+        key = "specimen_frames" if kind == "specimen" else "frames" if kind == "diffraction" else None
+        return max(1, len(self.result[0].get(key, []))) if key else 1
+
+    def cancel_export(self):
+        if self.exporting:
+            self.export_cancelled = True
+            self.export_progress.set_text("Stopping export...")
+        else:
+            self.export_dialog.close()
 
     def help_dialog(self):
         with ui.dialog() as dialog, ui.card().classes("w-[700px] max-w-full"):
@@ -807,13 +1114,23 @@ class DynamicalWorkspace:
 
 Specimen boundary copies are display-only and never enter the scattering calculation. Bloch unit cells are closed on all faces; multislice slabs are closed transversely, and along z only for an integer number of repeat cells. View shortcuts and Cartesian rotation buttons change only the preview camera, not the simulated specimen orientation or diffraction results.
 
+**Specimen series.** After a rotation or thickness calculation, the Specimen slider and Diffraction slider select the same frame. Rotation views show the actual oriented Bloch reference cell or the prepared multislice slab, including that angle's affine adjustment in Prepared cell. Multislice thickness views show the slab up to the actual exit depth; zero thickness contains no atoms. Bloch thickness changes the propagation distance, not the displayed periodic reference cell. Camera direction is retained while fitting each selected geometry. Saved projects retain compact repeat-cell geometries so inspection needs no new orthogonalization or diffraction calculation; older projects with only one preview need to be run again for this feature. Prepare alone still inspects only the initial orientation.
+
+Bloch precession provides an azimuth slider for its sampled effective crystal orientations; the diffraction remains the one precession-averaged pattern. Multislice precession tilts the illumination while leaving the specimen fixed, so no specimen geometry slider is needed. Thermal/chemical configurations change atomic arrangements, not the cell; the specimen preview still represents prepared sites and occupancy sectors, not individual random snapshots. The Potential tab retains the first orientation's full-slab static projection.
+
+Previews with more than 1,000,000 atoms/sites, including boundary copies, require confirmation before rendering. **Skip preview** retains the calculation and diffraction results; **Show specimen** lets you reconsider. This avoids sending the large scene to the browser without permission, but preparing the specimen and retaining its numerical data still require memory.
+
 **Allow cell adjustment** permits an additional affine strain/rotation within the selected tolerance, not the formation of an exact orthogonal supercell. For example, a hexagonal lattice can have a rectangular supercell without strain even with this option off. **Prepared cell** reports the original cell, beam-oriented reference, orthogonal repeat cell, final slab and affine matrix. The reported adjustment is the largest absolute component of A minus the identity, expressed as a percentage, not a principal-strain measurement.
+
+**Cell search limit** accepts 1 to 100, and **Affine tolerance** accepts 0 to 100%. These are CrysDiS limits; defaults remain 6 and 0.5%. Larger searches can consume substantial memory or create very large supercells. Large affine adjustments can change the specimen's physics; inspect Prepared cell before interpreting diffraction. Affine tolerance is ignored while Allow cell adjustment is unchecked.
 
 The log displays affine deviations below 1e-12 from the identity as zero (below 1e-10% adjustment). This only suppresses floating-point round-off in the log; saved matrices and simulation inputs retain their full precision. The separate preparation safety tolerance with cell adjustment off remains 0.0001%, plus a 1e-7 percentage-point comparison margin. Exceeding the allowed tolerance stops that job with an error, retains the previous completed result, and does not automatically switch methods or permit strain.
 
 Lengths in the specimen and thickness controls are **nm**; sampling, slices and RMS displacements are **angstroms**. Reciprocal cutoffs are **1/nm**, without a 2-pi factor. RMS is a per-Cartesian-direction displacement, not temperature. Imported CIF displacement parameters are not applied automatically.
 
-Contrast, direct-beam visibility and the display floor only affect visualization. Hover values, curves, CSV and NPZ retain calculated intensities relative to the incident beam. Multislice pixel data preserve diffuse scattering; indexed spots are an integration of those pixels.
+Contrast, direct-beam visibility and the display floor only affect visualization. By default, hover values show calculated intensities relative to the incident beam. **Normalize direct beam to 1** instead displays I/I000 for each frame, before contrast: detector pixels use the central pixel, while spot views use the integrated (000) reflection. The reference includes the direct beam even when hidden. Other reflections can exceed 1. If the reference is missing or zero, the view keeps incident-beam-relative intensities and shows a warning. The display floor and PNG follow the selected normalization; tables, curves, CSV, NPZ and saved raw results remain incident-beam-relative. Multislice pixel data preserve diffuse scattering; indexed spots are an integration of those pixels.
+
+**Color scale** and **Reverse colors** apply to detector pixels, indexed spots and their PNG exports. **Default** retains Magma for pixels and Viridis for indexed spots. Single-color spots instead uses its own spot-color control.
 
 **Indices** in detector-pixel view overlays indexed Bragg positions above the display floor; diffuse pixels do not have unique Miller indices. Coincident projected reflections share a label. Hover intensities use three decimal places, with scientific notation below 0.01; saved numerical data retain full precision.
 
@@ -874,9 +1191,11 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
     def clear_result(self):
         self.result = None
         self.frame = 0
-        self.scene.clear()
-        self.specimen_views = {}
-        self.specimen_fit_points = None
+        self.close_preview_dialog()
+        self.preview_meta = None
+        self.configure_specimen_series(None)
+        self.show_preview_button.set_visibility(False)
+        self.clear_specimen_view()
         self.job_message.set_text("")
         self.occupancy_note.set_text("")
         self.log_text.set_value("")
@@ -887,6 +1206,7 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
         self.result_badge.set_text("No calculation")
         self.status.set_text("Ready")
         self.warnings.set_text("")
+        self.normalization_note.set_visibility(False)
         self.specimen_info.set_text(self.values["source"]["name"])
         self.export_button.disable()
         self.table.rows = []
@@ -899,7 +1219,7 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
 
     def start(self, prepare_only=False):
         try:
-            if self.job:
+            if self.job or self.exporting:
                 return
             self.job_spec = self.spec()
             self.job = SimulationJob(self.job_spec, prepare_only)
@@ -943,6 +1263,7 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
             else:
                 meta, arrays = job.result()
                 if meta["prepared_only"]:
+                    self.configure_specimen_series(None)
                     self.render_specimen(meta)
                     self.tabs.set_value("specimen")
                     self.status.set_text("Specimen prepared")
@@ -970,6 +1291,8 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
         self.status.set_text("Cancelled; previous result retained")
 
     def dispose(self):
+        self.specimen_request += 1
+        self.close_preview_dialog()
         if self.job:
             self.job.close()
             self.job = None
@@ -977,6 +1300,7 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
 
     def show(self):
         self.refresh_crystal_options()
+        self.refresh_specimen_background()
         self.simulator.viewer_header.set_visibility(False)
         self.simulator.viewer_shell.set_visibility(False)
         self.root.set_visibility(True)
@@ -985,6 +1309,22 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
         self.root.set_visibility(False)
         self.simulator.viewer_header.set_visibility(True)
         self.simulator.viewer_shell.set_visibility(True)
+
+    def specimen_background(self):
+        settings = getattr(self.simulator, "global_display_settings", self.simulator.theme)
+        return settings.backgrounds.crystal
+
+    def refresh_specimen_background(self):
+        background = self.specimen_background()
+        if self.scene._props.get("background-color") == background:
+            return
+        self.scene.props(f"background-color={background}")
+        # NiceGUI initializes the clear color once; update an existing renderer too.
+        ui.run_javascript(f"""
+            const scene = getElement({self.scene.id});
+            scene?.renderer?.setClearColor({json.dumps(background)});
+            scene?.saedAxes?.setBackground({json.dumps(background)});
+        """)
 
     def empty_figure(self):
         fig = go.Figure()
@@ -1114,15 +1454,76 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
                     }};
                 }}
                 scene.saedFit();
+                if (!scene.saedFitObserver) {{
+                    const observer = new ResizeObserver(() => {{
+                        scene.saedFitPending = true;
+                        scene.saedFit();
+                    }});
+                    observer.observe(scene.$el);
+                    scene.saedFitObserver = observer;
+                    const removal = new MutationObserver(() => {{
+                        if (scene.$?.isUnmounted) {{
+                            observer.disconnect();
+                            removal.disconnect();
+                        }}
+                    }});
+                    removal.observe(document.body, {{childList:true, subtree:true}});
+                }}
             }}
         """)
 
-    def render_specimen(self, meta):
+    def clear_specimen_view(self):
+        self.scene.clear()
+        self.specimen_views = {}
+        self.specimen_fit_points = None
+        for button in self.view_buttons:
+            button.disable()
+        self.export_button.set_enabled(self.result is not None)
+
+    def close_preview_dialog(self):
+        if self.preview_dialog is not None:
+            dialog, self.preview_dialog = self.preview_dialog, None
+            dialog.close()
+            dialog.delete()
+
+    def warn_large_preview(self, meta, count, includes_boundary=False):
+        self.clear_specimen_view()
+        self.show_preview_button.set_visibility(True)
+        self.specimen_info.set_text(f"{meta['spec']['source']['name']} | preview not displayed")
+        cell = np.asarray(meta["preview"]["cell_nm"])
+        self.render_cell_details(meta, meta.get("preview_preflight", meta.get("preflight", {})), cell)
+        with ui.dialog().props("persistent") as dialog, ui.card().classes("w-[520px] max-w-full"):
+            ui.label("Large specimen preview").classes("text-lg font-semibold")
+            scope = "including boundary copies" if includes_boundary else "before adding boundary copies"
+            ui.label(f"This preview contains {count:,} atoms/sites ({scope}), exceeding {LARGE_PREVIEW_ATOMS:,}. "
+                     "Displaying it can use substantial memory and make the browser slow or unresponsive. "
+                     "Skipping the preview keeps your calculation and diffraction results.")
+            with ui.row().classes("w-full justify-end"):
+                ui.button("Skip preview", on_click=self.close_preview_dialog).props("outline")
+                def show():
+                    if self.preview_dialog is dialog and self.preview_meta is meta:
+                        # Rendering deletes the dialog; keep subsequent UI calls in a live slot.
+                        with self.root:
+                            self.render_specimen(meta, allow_large=True)
+                ui.button("Display anyway", on_click=show)
+        self.preview_dialog = dialog
+        dialog.open()
+
+    def render_specimen(self, meta, *, allow_large=False, camera=None, preserve_view=False):
+        self.close_preview_dialog()
+        self.preview_meta = meta
         preview = meta["preview"]
         self.occupancy_note.set_text(meta.get("occupancy_summary", ""))
+        if not allow_large and len(preview["positions_nm"]) > LARGE_PREVIEW_ATOMS:
+            self.warn_large_preview(meta, len(preview["positions_nm"]))
+            return
         cell = np.asarray(preview["cell_nm"])
         vertices = np.asarray(list(product((0, 1), repeat=3))) @ cell
         points, original_indices = specimen_display_atoms(preview, specimen_periodic_axes(meta))
+        if not allow_large and len(points) > LARGE_PREVIEW_ATOMS:
+            self.warn_large_preview(meta, len(points), includes_boundary=True)
+            return
+        self.show_preview_button.set_visibility(False)
         all_points = np.concatenate([vertices, points])
         center = (all_points.max(0) + all_points.min(0)) / 2
         scale = 4 / max(float(np.ptp(all_points, axis=0).max()), 1e-6)
@@ -1155,7 +1556,12 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
                               for view in ("beam", "side", "oblique")}
         for button in self.view_buttons:
             button.enable()
-        self.set_specimen_view("oblique")
+        if not preserve_view:
+            if camera:
+                self.apply_specimen_view(fitted_specimen_view(self.specimen_fit_points,
+                    np.asarray(camera["position"]) - camera["target"], camera["up"], radius))
+            else:
+                self.set_specimen_view("oblique")
         details = meta.get("preview_preflight", meta.get("preflight", {}))
         count_label = (f"{preview['atom_count']} sites; {preview['expected_atom_count']:.6g} atoms (occupancy-weighted)"
                        if preview.get("disordered") else f"{preview['atom_count']} atoms")
@@ -1175,8 +1581,11 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
             info += f" | grid {details['grid'][0]} x {details['grid'][1]} | {details['slices']} slices"
         if meta["spec"]["experiment"] == "rotation":
             info += f" | prepared orientation: {meta.get('preview_angle_deg',0):g} deg"
+        if not count:
+            info += " | entrance plane: no specimen traversed"
         self.specimen_info.set_text(info)
         self.render_cell_details(meta, details, cell)
+        self.export_button.enable()
 
     def specimen_sector_colors(self, preview, source):
         if not self.sector_colors or not self.sector_script or "source_indices" not in preview:
@@ -1202,10 +1611,10 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
         lines = []
         for label, matrix in cells:
             lengths = np.linalg.norm(matrix, axis=1)
-            angles = [np.rad2deg(np.arccos(np.clip(np.dot(matrix[i], matrix[j]) / (lengths[i] * lengths[j]), -1, 1)))
-                      for i, j in ((1, 2), (0, 2), (0, 1))]
+            angles = [f"{np.rad2deg(np.arccos(np.clip(np.dot(matrix[i], matrix[j]) / (lengths[i] * lengths[j]), -1, 1))):.6g}"
+                      if lengths[i] * lengths[j] > 0 else "n/a" for i, j in ((1, 2), (0, 2), (0, 1))]
             lines.append(f"{label}:\n  a, b, c = {', '.join(f'{v:.6g}' for v in lengths)} nm"
-                         f"; alpha, beta, gamma = {', '.join(f'{v:.6g}' for v in angles)} deg")
+                         f"; alpha, beta, gamma = {', '.join(angles)} deg")
         if "affine_matrix" in details:
             matrix, change = displayed_affine(details["affine_matrix"], details["affine_adjustment_percent"])
             lines.append(f"Affine adjustment (max |A - I|): {change:.6g}%")
@@ -1217,9 +1626,11 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
                          + ", ".join(f"{element}: {count:.6g}" for element, count in counts.items()) + f" [{scope}]")
         if meta.get("configuration_atom_counts"):
             counts = [n for orientation in meta["configuration_atom_counts"] for n in orientation]
-            lines.append(f"Actual atoms per sampled slab: {min(counts)} to {max(counts)}; mean {np.mean(counts):.6g}")
+            lines.append(f"Actual atoms per sampled full slab: {min(counts)} to {max(counts)}; mean {np.mean(counts):.6g}")
         if meta.get("occupancy_summary"):
             lines.append(meta["occupancy_summary"])
+        if "preview_thickness_nm" in meta and meta["method"] == "bloch":
+            lines.append(f"Bloch propagation thickness: {meta['preview_thickness_nm']:.6g} nm; the periodic reference cell is unchanged.")
         self.cell_info.set_text("\n".join(lines))
         self.cell_details.set_visibility(True)
 
@@ -1232,7 +1643,8 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
         self.frame_slider.props(f"max={max(1,len(meta['frames'])-1)}")
         self.frame_slider.set_value(0)
         self.frame_slider.set_visibility(len(meta["frames"]) > 1)
-        self.render_specimen(meta)
+        self.configure_specimen_series(meta)
+        self.render_specimen(backend.specimen_frame_meta(meta, 0) if self.specimen_series_meta else meta)
         modes = {"indexed": "Indexed spots", "monochrome": "Single-color spots",
                  **({"pixels": "Detector pixels"} if "pixels_0" in arrays else {})}
         self.view_mode.set_options(modes, value=previous_mode if previous_mode in modes else
@@ -1251,53 +1663,155 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
         self.render_potential()
         self.tabs.set_value("diffraction")
 
+    def configure_specimen_series(self, meta):
+        self.specimen_request += 1
+        self.specimen_series_meta = meta if meta and meta.get("specimen_frames") else None
+        self.specimen_index = 0
+        frames = meta.get("specimen_frames", []) if meta else []
+        self.specimen_slider.props(f"max={max(1, len(frames)-1)}")
+        self.specimen_slider.set_value(0)
+        self.specimen_slider.set_visibility(len(frames) > 1)
+        self.update_specimen_frame_label()
+        if meta and not frames and len(meta.get("frames", [])) > 1:
+            self.specimen_frame_label.set_text("Only the initial specimen geometry is available in this saved result.")
+
+    def update_specimen_frame_label(self):
+        meta = self.specimen_series_meta
+        if not meta:
+            self.specimen_frame_label.set_text("")
+            return
+        frames = meta["specimen_frames"]
+        frame = frames[self.specimen_index]
+        if meta["spec"]["experiment"] == "precession":
+            text = (f"Azimuth {self.specimen_index+1}/{len(frames)} | {frame['angle_deg']:.6g} deg"
+                    f" | cone {meta['spec']['precession_mrad']:g} mrad | diffraction: precession average")
+        else:
+            text = (f"Frame {self.specimen_index+1}/{len(frames)} | thickness {frame['thickness_nm']:.6g} nm"
+                    f" | rotation {frame['angle_deg']:.6g} deg")
+        self.specimen_frame_label.set_text(text)
+
+    def show_specimen_frame(self):
+        # Capture before NiceGUI schedules the coroutine; a newer project can invalidate it.
+        meta, index = self.specimen_series_meta, self.specimen_index
+        self.specimen_request += 1
+        return self._show_specimen_frame(meta, index, self.specimen_request)
+
+    async def _show_specimen_frame(self, meta, index, request):
+        async with self.specimen_frame_lock:
+            if request != self.specimen_request:
+                return
+            self.specimen_frame_label.set_text(f"Loading specimen frame {index+1}...")
+            try:
+                camera = None
+                if self.specimen_fit_points is not None:
+                    camera = await ui.run_javascript(f"""
+                        const scene = getElement({self.scene.id});
+                        if (!scene?.camera) return null;
+                        return {{position: scene.camera.position.toArray(), up: scene.camera.up.toArray(),
+                                 target: scene.controls.target.toArray()}};
+                    """)
+                selected = await asyncio.to_thread(backend.specimen_frame_meta, meta, index)
+                if request != self.specimen_request:
+                    return
+                self.render_specimen(selected, camera=camera)
+                self.update_specimen_frame_label()
+            except Exception as exc:
+                if request == self.specimen_request:
+                    self.clear_specimen_view()
+                    self.specimen_frame_label.set_text(f"Unable to display specimen frame: {exc}")
+
+    def change_specimen_frame(self, event):
+        meta = self.specimen_series_meta
+        if self.refreshing or self.exporting or not meta or int(event.value) == self.specimen_index:
+            return
+        self.specimen_index = min(max(0, int(event.value)), len(meta["specimen_frames"])-1)
+        self.frame = meta["specimen_frames"][self.specimen_index]["result_frame"]
+        self.frame_slider.set_value(self.frame)
+        self.render_result()
+        return self.show_specimen_frame()
+
     def change_frame(self, event):
-        if self.result:
-            self.frame = min(max(0, int(event.value)), len(self.result[0]["frames"])-1)
-            self.render_result()
+        if self.refreshing or self.exporting or not self.result or int(event.value) == self.frame:
+            return
+        meta = self.result[0]
+        self.frame = min(max(0, int(event.value)), len(meta["frames"])-1)
+        self.frame_slider.set_value(self.frame)
+        self.render_result()
+        if meta.get("specimen_frames"):
+            if self.specimen_series_meta is not meta:
+                self.configure_specimen_series(meta)
+            self.specimen_index = next(i for i, f in enumerate(meta["specimen_frames"]) if f["result_frame"] == self.frame)
+            self.specimen_slider.set_value(self.specimen_index)
+            return self.show_specimen_frame()
+
+    def selected_colorscale(self):
+        name = self.color_scale.value
+        if name == "default":
+            name = "Magma" if self.view_mode.value == "pixels" else "Viridis"
+        return name + ("_r" if self.reverse_scale.value else "")
+
+    def display_normalization(self, detector=False, frame=None):
+        frame = self.frame if frame is None else frame
+        if self.normalize_direct.value:
+            reference = direct_beam_reference(self.result[1], frame, detector)
+            if reference is not None:
+                return reference, "I / direct beam", ""
+            return 1., "I / incident beam", (
+                "Direct-beam normalization unavailable: the reference is missing, zero or too small for a finite ratio. "
+                "Showing incident-beam-relative intensities for this frame.")
+        return 1., "I / incident beam", ""
 
     def render_result(self):
         if self.refreshing:
             return
         monochrome = self.view_mode.value == "monochrome"
         self.single_color_controls.set_visibility(monochrome)
+        self.color_scale.set_visibility(not monochrome)
+        self.reverse_scale.set_visibility(not monochrome)
         if not self.result:
             return
         meta, arrays = self.result
         i = self.frame
         floor = max(float(self.floor.value or 1e-8), 1e-16)
+        detector = self.view_mode.value == "pixels" and f"pixels_{i}" in arrays
+        divisor, intensity_label, note = self.display_normalization(detector)
+        self.normalization_note.set_text(note)
+        self.normalization_note.set_visibility(bool(note))
+        colorbar_title = f"{self.scale.value}<br>{intensity_label}"
+        colorscale = self.selected_colorscale()
         fig = self.empty_figure()
-        if self.view_mode.value == "pixels" and f"pixels_{i}" in arrays:
-            raw = arrays[f"pixels_{i}"].copy()
+        if detector:
+            raw = arrays[f"pixels_{i}"] / divisor
             qx, qy = arrays[f"qx_{i}"], arrays[f"qy_{i}"]
             if not self.central.value:
                 raw[np.argmin(abs(qx)), np.argmin(abs(qy))] = 0
             z = display_values(raw, self.scale.value, floor)
             fig.add_trace(go.Heatmap(x=qx.tolist(), y=qy.tolist(), z=z.T.tolist(),
                           customdata=[[format_intensity(v) for v in row] for row in raw.T],
-                          colorscale="Magma", colorbar=dict(title=self.scale.value),
-                          hovertemplate="qx: %{x:.5g} nm^-1<br>qy: %{y:.5g} nm^-1<br>Intensity: %{customdata}<extra></extra>"))
+                          colorscale=colorscale, colorbar=dict(title=colorbar_title),
+                          hovertemplate="qx: %{x:.5g} nm^-1<br>qy: %{y:.5g} nm^-1<br>" + intensity_label + ": %{customdata}<extra></extra>"))
             if self.labels.value:
-                pos, _vals, labels = visible_reflections(arrays, i, floor, self.central.value, detector=True)
+                label_divisor, _, _ = self.display_normalization()
+                pos, _vals, labels = visible_reflections(arrays, i, floor, self.central.value, detector=True, divisor=label_divisor)
                 xy, labels = detector_labels(pos, labels)
                 fig.add_trace(go.Scatter(x=[p[0] for p in xy], y=[p[1] for p in xy], mode="text", text=labels,
                                         textposition="top right", textfont=dict(color="white", size=12,
                                             shadow="0 0 2px #000, 0 0 2px #000"),
                                         hoverinfo="skip", showlegend=False))
         else:
-            pos, vals, labels = visible_reflections(arrays, i, floor, self.central.value)
+            pos, vals, labels = visible_reflections(arrays, i, floor, self.central.value, divisor=divisor)
             custom = [[label, format_intensity(v)] for label, v in zip(labels, vals)]
             if monochrome:
-                color, brightness, sizes = self.single_color_style(vals)
+                color, brightness, sizes = self.single_color_style(vals, divisor)
                 marker = dict(size=sizes.tolist(), color=color, opacity=brightness.tolist(), line=dict(width=0))
                 fig.update_layout(plot_bgcolor="#000000", xaxis_showgrid=False, yaxis_showgrid=False)
             else:
-                marker = dict(size=10, color=display_values(vals, self.scale.value, floor).tolist(), colorscale="Viridis",
-                              showscale=True, colorbar=dict(title=self.scale.value))
+                marker = dict(size=10, color=display_values(vals, self.scale.value, floor).tolist(), colorscale=colorscale,
+                              showscale=True, colorbar=dict(title=colorbar_title))
             fig.add_trace(go.Scatter(x=pos[:,0].tolist(), y=pos[:,1].tolist(), mode="markers+text" if self.labels.value else "markers",
                           text=labels if self.labels.value else None, textposition="top right", customdata=custom,
                           marker=marker, textfont=dict(color="#E5E7EB") if monochrome else None,
-                          hovertemplate="%{customdata[0]}<br>Intensity: %{customdata[1]}<br>qx: %{x:.5g} nm^-1<br>qy: %{y:.5g} nm^-1<extra></extra>"))
+                          hovertemplate="%{customdata[0]}<br>" + intensity_label + ": %{customdata[1]}<br>qx: %{x:.5g} nm^-1<br>qy: %{y:.5g} nm^-1<extra></extra>"))
         fig.update_layout(xaxis=dict(title="qx (1/nm)", zeroline=False), yaxis=dict(title="qy (1/nm)", scaleanchor="x", scaleratio=1, zeroline=False))
         self.pattern.update_figure(self.plot_data(fig))
         frame = meta["frames"][i]
@@ -1308,11 +1822,11 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
         self.table.update()
         self.table_note.set_text(f"{len(order)} of {len(arrays['hkl'])} reflections; CSV contains all calculated reflections.")
 
-    def single_color_style(self, values):
+    def single_color_style(self, values, divisor=1., frame=None):
         color = str(self.spot_color.value or "").strip()
         if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
             color = SINGLE_COLOR_DEFAULT
-        peak = float(self.result[1]["intensities"][self.frame].max(initial=0.))
+        peak = float(self.result[1]["intensities"][self.frame if frame is None else frame].max(initial=0.)) / divisor
         brightness, sizes = single_color_spot_style(values, peak, float(self.spot_size_scaling.value or 0.),
                                                     self.scale.value, max(float(self.floor.value or 1e-8), 1e-16))
         return color, brightness, sizes
@@ -1366,14 +1880,127 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
         except Exception as exc:
             ui.notify(str(exc), type="negative")
 
+    def check_export_cancelled(self):
+        if self.export_cancelled:
+            raise ImageExportCancelled()
+
+    async def image_png(self, kind):
+        if kind == "specimen":
+            async with self.specimen_frame_lock:
+                if self.specimen_fit_points is None:
+                    raise ValueError("Display the specimen before exporting it. A skipped large preview is not rendered automatically.")
+                return await self.scene.png(self.image_dpi(), str(self.export_background.value),
+                                             self.export_transparent.value, self.export_hide_axes.value)
+        return self.png_bytes() if kind == "diffraction" else self.potential_png_bytes()
+
+    def series_image_name(self, name, kind, index):
+        meta = self.result[0]
+        frame = meta["specimen_frames" if kind == "specimen" else "frames"][index]
+        experiment = meta["spec"]["experiment"]
+        value, unit = (frame["thickness_nm"], "nm") if experiment == "thickness" else (frame["angle_deg"], "deg")
+        label = "azimuth" if experiment == "precession" else experiment
+        return f"{name}_{kind}_{index+1:04d}_{label}_{value:.6g}{unit}.png"
+
+    async def write_specimen_series(self, archive, name):
+        async with self.specimen_frame_lock:
+            if self.specimen_fit_points is None:
+                raise ValueError("Display the specimen before exporting its series.")
+            original = self.preview_meta
+            original_camera = copy.deepcopy(self.scene.camera)
+            approved_count = max(LARGE_PREVIEW_ATOMS, len(self.specimen_fit_points)-8)
+            camera = await self.scene.save_export_view()
+            try:
+                count = self.export_frame_count("specimen")
+                for index in range(count):
+                    self.check_export_cancelled()
+                    self.export_progress.set_text(f"Specimen: {index+1} / {count}")
+                    selected = await asyncio.to_thread(backend.specimen_frame_meta, self.result[0], index)
+                    if len(selected["preview"]["positions_nm"]) <= approved_count:
+                        points, _ = specimen_display_atoms(selected["preview"], specimen_periodic_axes(selected))
+                        allowed = len(points) <= approved_count
+                        del points
+                    else:
+                        allowed = False
+                    if not allowed:
+                        raise ValueError(f"Specimen frame {index+1} exceeds the approved preview size. "
+                                         "Display and approve the largest specimen frame first, then retry the series export.")
+                    self.check_export_cancelled()
+                    self.render_specimen(selected, allow_large=True, camera=camera)
+                    png = await self.scene.png(self.image_dpi(), str(self.export_background.value),
+                                               self.export_transparent.value, self.export_hide_axes.value)
+                    self.check_export_cancelled()
+                    archive.writestr(self.series_image_name(name, "specimen", index), png)
+            finally:
+                self.render_specimen(original, allow_large=True, preserve_view=True)
+                self.scene.camera = original_camera
+                await self.scene.restore_export_view()
+
+    async def image_series_bytes(self, kind, name):
+        # Keep only one rendered frame in memory while assembling the archive.
+        with tempfile.TemporaryFile() as output:
+            with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as archive:
+                if kind == "specimen":
+                    await self.write_specimen_series(archive, name)
+                else:
+                    count = self.export_frame_count(kind)
+                    for index in range(count):
+                        self.check_export_cancelled()
+                        self.export_progress.set_text(f"Diffraction: {index+1} / {count}")
+                        await asyncio.sleep(0)
+                        png = self.png_bytes(frame=index)
+                        self.check_export_cancelled()
+                        archive.writestr(self.series_image_name(name, kind, index), png)
+            self.check_export_cancelled()
+            output.seek(0)
+            return output.read()
+
     async def export_result(self):
-        if not self.result:
+        if self.exporting:
             return
         try:
-            meta, arrays = self.result
-            spec = backend.SimulationSpec.from_dict(meta["spec"])
+            if self.job:
+                raise ValueError("Wait for the current calculation to finish before exporting.")
+            self.exporting = True
+            self.export_cancelled = False
+            self.export_dialog.props("persistent")
+            self.export_fields.props("inert")
+            self.export_progress.set_text("Preparing export...")
+            self.export_progress.set_visibility(True)
+            self.update_export_controls()
             name = self.safe_name(self.export_name.value)
             kind = self.export_format.value
+            if kind == "png":
+                selected = [key for key in ("specimen", "diffraction", "potential") if getattr(self, f"export_{key}").value]
+                if not selected:
+                    raise ValueError("Select at least one image to export.")
+                if any(key != "specimen" for key in selected) and not self.result:
+                    raise ValueError("Run a calculation before exporting diffraction or potential images.")
+                if self.export_series.value:
+                    for key in selected:
+                        self.check_export_cancelled()
+                        if self.export_frame_count(key) > 1:
+                            data = await self.image_series_bytes(key, name)
+                            filename = f"{name}_{key}_series.zip"
+                        else:
+                            data = await self.image_png(key)
+                            filename = f"{name}_{key}.png"
+                        self.check_export_cancelled()
+                        await self.deliver(data, filename)
+                    self.export_dialog.close()
+                    return
+                images = {}
+                for key in selected:
+                    self.check_export_cancelled()
+                    images[name + "_" + key + ".png"] = await self.image_png(key)
+                for filename, data in images.items():
+                    self.check_export_cancelled()
+                    await self.deliver(data, filename)
+                self.export_dialog.close()
+                return
+            if not self.result:
+                raise ValueError("Run a calculation before exporting numerical results.")
+            meta, arrays = self.result
+            spec = backend.SimulationSpec.from_dict(meta["spec"])
             if kind == "csv":
                 data, suffix = await asyncio.to_thread(backend.reflection_csv, meta, arrays), ".csv"
             elif kind == "npz":
@@ -1385,43 +2012,78 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
             elif kind == "python":
                 data, suffix = backend.reproducible_script(spec), ".py"
             else:
-                data, suffix = self.png_bytes(), ".png"
+                raise ValueError("Unknown export format.")
+            self.check_export_cancelled()
             await self.deliver(data, name + suffix)
             self.export_dialog.close()
+        except ImageExportCancelled:
+            ui.notify("Export cancelled. Any files already saved are retained.", type="info")
         except Exception as exc:
             ui.notify(f"Export failed: {exc}", type="negative")
+        finally:
+            self.exporting = False
+            self.export_dialog.props(remove="persistent")
+            self.export_fields.props(remove="inert")
+            self.export_progress.set_visibility(False)
+            self.update_export_controls()
 
-    def png_bytes(self):
-        from matplotlib.figure import Figure
-        from matplotlib.backends.backend_agg import FigureCanvasAgg
-        meta, arrays = self.result
+    def image_dpi(self):
         dpi = int(self.export_dpi.value or 300)
         if not 72 <= dpi <= 1200:
             raise ValueError("Image quality must be 72 to 1200 dpi.")
-        fig = Figure(figsize=(6, 6), dpi=dpi, layout="constrained")
+        return dpi
+
+    def potential_png_bytes(self):
+        from matplotlib.figure import Figure
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        if not self.result or "potential" not in self.result[1]:
+            raise ValueError("This result has no projected potential. Run a multislice calculation to export it.")
+        meta, arrays = self.result
+        values = arrays["potential"]
+        extent = meta["potential_extent_nm"]
+        x, y = [np.arange(n)*length/n for n, length in zip(values.shape, extent)]
+        fig = Figure(figsize=(6, 6), dpi=self.image_dpi(), layout="constrained")
         FigureCanvasAgg(fig)
         ax = fig.add_subplot()
-        i = self.frame
+        artist = ax.pcolormesh(x, y, values.T, cmap=diffraction_colormap("Cividis"), shading="nearest")
+        fig.colorbar(artist, ax=ax, label="V \u00c5")
+        ax.set(xlabel="x (nm)", ylabel="y (nm)", aspect="equal",
+               title=meta.get("potential_description", "Static projected potential"))
+        return self.finish_plot_png(fig)
+
+    def png_bytes(self, frame=None):
+        from matplotlib.figure import Figure
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        meta, arrays = self.result
+        fig = Figure(figsize=(6, 6), dpi=self.image_dpi(), layout="constrained")
+        FigureCanvasAgg(fig)
+        ax = fig.add_subplot()
+        hide_labels = self.export_hide_labels.value
+        i = self.frame if frame is None else frame
         floor = max(float(self.floor.value or 1e-8), 1e-16)
         monochrome = self.view_mode.value == "monochrome"
-        if self.view_mode.value == "pixels" and f"pixels_{i}" in arrays:
-            raw = arrays[f"pixels_{i}"].copy()
+        detector = self.view_mode.value == "pixels" and f"pixels_{i}" in arrays
+        divisor, intensity_label, _ = self.display_normalization(detector, frame=i)
+        cmap = diffraction_colormap(self.selected_colorscale())
+        if detector:
+            raw = arrays[f"pixels_{i}"] / divisor
             qx, qy = arrays[f"qx_{i}"], arrays[f"qy_{i}"]
             if not self.central.value:
                 raw[np.argmin(abs(qx)), np.argmin(abs(qy))] = 0
-            artist = ax.pcolormesh(qx, qy, display_values(raw, self.scale.value, floor).T, cmap="magma", shading="nearest")
-            if self.labels.value:
+            artist = ax.pcolormesh(qx, qy, display_values(raw, self.scale.value, floor).T, cmap=cmap, shading="nearest")
+            if self.labels.value and not hide_labels:
                 from matplotlib import patheffects
-                pos, _vals, labels = visible_reflections(arrays, i, floor, self.central.value, detector=True)
+                label_divisor, _, _ = self.display_normalization(frame=i)
+                pos, _vals, labels = visible_reflections(arrays, i, floor, self.central.value, detector=True, divisor=label_divisor)
                 xy, labels = detector_labels(pos, labels)
                 for point, label in zip(xy, labels):
                     ax.annotate(label, point, xytext=(4, 4), textcoords="offset points", fontsize=7, color="white",
                                 path_effects=[patheffects.withStroke(linewidth=1.5, foreground="black")], clip_on=True)
         else:
-            pos, vals, labels = visible_reflections(arrays, i, floor, self.central.value)
+            pos, vals, labels = visible_reflections(arrays, i, floor, self.central.value, divisor=divisor)
             if monochrome:
                 from matplotlib.colors import to_rgb
-                color, brightness, sizes = self.single_color_style(vals)
+                color, brightness, sizes = self.single_color_style(vals, divisor, frame=i)
                 rgba = np.column_stack([np.tile(to_rgb(color), (len(vals), 1)), brightness])
                 artist = ax.scatter(pos[:,0], pos[:,1], c=rgba, s=(sizes * .75)**2, linewidths=0)
                 fig.set_facecolor("black")
@@ -1432,14 +2094,25 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
                 for text in (ax.title, ax.xaxis.label, ax.yaxis.label):
                     text.set_color("white")
             else:
-                artist = ax.scatter(pos[:,0], pos[:,1], c=display_values(vals, self.scale.value, floor), cmap="viridis", s=28)
-            if self.labels.value:
+                artist = ax.scatter(pos[:,0], pos[:,1], c=display_values(vals, self.scale.value, floor), cmap=cmap, s=28)
+            if self.labels.value and not hide_labels:
                 for xy, label in zip(pos, labels):
                     ax.annotate(label, xy[:2], xytext=(4,4), textcoords="offset points", fontsize=7,
                                 color="white" if monochrome else "black")
         if not monochrome:
-            fig.colorbar(artist, ax=ax, label=self.scale.value + " intensity")
+            fig.colorbar(artist, ax=ax, label=self.scale.value + " " + intensity_label)
         ax.set(xlabel="qx (1/nm)", ylabel="qy (1/nm)", aspect="equal", title=meta["spec"]["source"]["name"])
+        return self.finish_plot_png(fig)
+
+    def finish_plot_png(self, fig):
+        if self.export_hide_labels.value:
+            for axes in fig.axes:
+                axes.set(title="", xlabel="", ylabel="")
+                for minor in (False, True):
+                    axes.set_xticks([], minor=minor)
+                    axes.set_yticks([], minor=minor)
+                axes.xaxis.offsetText.set_visible(False)
+                axes.yaxis.offsetText.set_visible(False)
         out = io.BytesIO()
         fig.savefig(out, format="png")
         return out.getvalue()

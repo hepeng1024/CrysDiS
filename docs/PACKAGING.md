@@ -20,6 +20,43 @@ CrysDiS-Linux-v0.1.0.tar.gz
 CrysDiS-macOS-arm64-v0.1.0.zip
 ```
 
+## Dynamical Diffraction Dependencies
+
+Use the same Python interpreter for installation and packaging:
+
+```bash
+python -m pip install -e ".[package]"
+python -m pip check
+```
+
+abTEM 1.0.11, ASE, Dask and threadpoolctl are standard runtime requirements. abTEM's
+dependencies include Numba/llvmlite, pyFFTW, Zarr and the other scientific helpers;
+pip installs them transitively. PyInstaller and pywebview are provided by the
+`package` extra, not the server/runtime requirements file.
+
+PyInstaller analyzes imports in the build environment; adding a dependency to
+`requirements.txt` does not install or bundle it by itself. The Windows and macOS
+scripts fail early if the required build imports fail, and collect abTEM's data,
+source files and metadata as well as ASE/Dask data. The local `CrysDiS_abtem.py`
+and `CrysDiS_abtem_backend.py` modules must remain next to `CrysDiS.py` in the repo.
+The scripts also include the dynamically imported NumPy FFT compatibility module
+used by newer SciPy releases; static import analysis can otherwise miss it.
+
+After building, verify both packaged solvers without opening the GUI:
+
+```bash
+# macOS
+python tests/smoke_abtem_bundle.py dist/CrysDiS.app/Contents/MacOS/CrysDiS
+# Windows
+python tests/smoke_abtem_bundle.py dist/CrysDiS/CrysDiS.exe
+```
+
+This exercises both potential parameter tables, thermal displacements, numerical
+outputs and version metadata using the frozen worker. macOS CI runs this check
+before uploading the artifact. Also test launching the UI, CIF import, native
+Save As and cancellation on the target OS. A successful Linux build does not
+certify a Windows or macOS bundle.
+
 ## Package Data Behavior
 
 Packaged apps include a clean bundled `custom_crystals_local.json` seed library. User-created structures and uploaded CIF structures are saved in the user's app-data folder, not inside the bundled app folder.
@@ -34,6 +71,10 @@ macOS:   ~/Library/Application Support/CrysDiS/custom_crystals.json
 
 ## Windows Desktop Package
 
+For a new laptop or a handoff to another Codex session, use the [Windows packaging handoff](WINDOWS_PACKAGING_HANDOFF.md). It includes the interpreter setup, proven build configuration, release checks, caveats, version reference, and a ready-to-use Codex prompt.
+
+**Before the next Windows release:** read the handoff's [native-startup regression section](WINDOWS_PACKAGING_HANDOFF.md#native-startup-regression-required-before-the-next-build). A recipient could run v0.1.4 but not show v0.2.1's native window, even though its localhost interface worked. The guide records verified archive comparisons, early multiprocessing bootstrap and logging work to implement, explicit browser recovery, and required other-machine testing. The earlier handoff recorded these hardening changes as not yet implemented in the application; confirm their status before release, because the new packaging notes do not establish that this regression was fixed; successful packaging on the build laptop alone is insufficient release validation.
+
 From Windows PowerShell in this folder, create and activate an environment:
 
 ```powershell
@@ -41,12 +82,14 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
+python -m pip install -e ".[package]"
 ```
 
 If you already have the `crysdis` conda environment, activate it instead:
 
 ```powershell
 conda activate crysdis
+python -m pip install -e ".[package]"
 ```
 
 Run normally during development:
@@ -85,6 +128,12 @@ dist\CrysDiS\CrysDiS.exe
 
 The build uses `assets\CrysDiS.ico` as the executable icon and bundles the full `assets\` folder, including `CrysDiS.ico` and `CrysDiS.png`.
 
+Keep `CrysDiS_animation.py`, `CrysDiS_markers.py`, and `CrysDiS_views.py` next to `CrysDiS.py` when building. The Windows script checks the Python version and installed dependencies, compiles the four original source files, and explicitly includes the three original support modules. The new dynamical diffraction modules and their packaging requirements are described in the Dynamical Diffraction Dependencies section above. After building, it checks the executable's Python archive for these modules, pywebview, and the animation/marker rendering dependencies. A failed preflight, build, or bundle check stops the script with an error.
+
+`requirements.txt` lists runtime dependencies; the `.[package]` extra in `pyproject.toml` also installs PyInstaller and pywebview for Windows desktop builds. The source `.py` files are compiled into the executable's Python archive and do not need to be copied beside the distributed executable.
+
+To repeat the dependency and bundle checks without rebuilding, run `./package_windows.ps1 -VerifyOnly` with the same Python environment.
+
 For distribution, zip the whole folder:
 
 ```text
@@ -94,6 +143,9 @@ dist\CrysDiS\
 Do not share only `CrysDiS.exe`, because the `--onedir` executable needs the bundled support files next to it.
 
 ## Linux Desktop Package
+
+For the new-laptop walkthrough, previous Linux failure modes, and a ready-to-use
+Codex handoff, see the [Linux Packaging Guide](LINUX_PACKAGING_GUIDE.md).
 
 These commands apply to the Linux packaging checkout that contains the Ubuntu packaging helpers such as `pack_onedir.py`, `requirements-build.txt`, and `scripts/verify_linux_bundle.sh`.
 
@@ -115,6 +167,22 @@ Build the Linux app folder:
 ```bash
 python pack_onedir.py
 ```
+
+The packer checks the active Python environment against `pyproject.toml`,
+`requirements.txt`, and `requirements-build.txt` before building. If dependencies
+have changed, update that environment first:
+
+```bash
+python -m pip install -r requirements.txt -r requirements-build.txt
+```
+
+Application modules are read from `[tool.setuptools].py-modules` in
+`pyproject.toml`. Keep `CrysDiS.py`, `CrysDiS_markers.py`, `CrysDiS_views.py`, and
+`CrysDiS_animation.py` together in the checkout. The packer includes these modules
+in the executable's Python archive, including the animation code loaded when an
+export dialog opens. Users do not need separate Python source files to run it.
+NiceGUI's scene/sortable assets, pymatgen/spglib data and libraries, and
+periodictable's scattering coefficients are bundled as well. Keep the two new abTEM modules in the checkout as well. Confirm that they are listed in `pyproject.toml` and that the Linux packer collects their dependencies and required data before releasing a dynamical diffraction build.
 
 The Linux output appears at:
 
@@ -156,6 +224,18 @@ To verify an existing Linux bundle manually:
 scripts/verify_linux_bundle.sh
 ```
 
+Verification also runs the executable's `--verify-bundle` self-check through
+`run_CrysDiS.sh`. It checks both diffraction methods for FCC/BCC/HCP, marker
+geometry, saved-view storage, PNG rendering, and GIF/PNG-sequence export. It uses
+temporary app-data folders and does not modify personal structures or saved views.
+The Linux entry point for packaging is `packaging/linux_entry.py`; normal startup
+still calls `CrysDiS.main()`.
+
+The verification coverage described above predates the new abTEM packaging notes.
+Do not assume it verifies the dynamical diffraction solvers: confirm Linux-specific
+smoke-test coverage before release. The new notes provide explicit frozen-worker
+smoke-test commands for Windows and macOS, not Linux.
+
 For faster repeated local test builds after the first successful Linux build:
 
 ```bash
@@ -189,6 +269,12 @@ assets/CrysDiS.png
 assets/CrysDiS.ico
 custom_crystals_local.json
 CrysDiS.py
+CrysDiS_animation.py
+CrysDiS_markers.py
+CrysDiS_views.py
+CrysDiS_abtem.py
+CrysDiS_abtem_backend.py
+tests/smoke_abtem_bundle.py
 pyproject.toml
 requirements.txt
 ```
@@ -235,9 +321,9 @@ Before creating a release:
 
 1. Update the version/tag name, for example `v0.1.0`.
 2. Build and test the Windows package on Windows.
-3. Build and test the Linux package on Linux.
+3. Build and test the Linux package on Linux. Confirm dynamical diffraction bundle verification coverage.
 4. Build the macOS package with GitHub Actions or on a Mac.
-5. Upload the generated archives to GitHub Releases.
+5. Complete the applicable dynamical diffraction smoke tests and target-OS UI checks described above before uploading the generated archives to GitHub Releases.
 6. Do not commit `dist/`, `build/`, generated archives, or `*.spec` files to the normal source tree.
 
 Useful local checks:
