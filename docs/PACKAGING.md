@@ -2,6 +2,22 @@
 
 This document is for developers who want to build CrysDiS desktop packages.
 
+**v0.3.0 status (2026-12-01):** the Linux recipe now explicitly bundles the
+compatible Conda X11 libraries and enforces CAEN's confirmed glibc 2.34 target.
+The build environment is `crysdis-linux-build` on the new glibc 2.43 laptop. Read the
+[current Linux guide and old-laptop handoff](LINUX_PACKAGING_GUIDE.md) for build
+commands and acceptance-test status. The earlier candidate that included host
+libraries requiring glibc 2.38 has been archived under `dist/previous-candidates/`.
+The destination is RHEL 9.9, x86_64, glibc 2.34. A binary-symbol audit is necessary
+but does not replace testing on the actual CAEN graphical desktop.
+The replacement's 348 ELF files require at most GLIBC_2.27; frozen solver/export
+checks and local headless-browser checks passed, including after extraction.
+The Linux release remains browser-based, not a GTK/Qt native app.
+
+Early frozen multiprocessing dispatch and desktop startup diagnostics are now
+implemented in source, but the reported Windows native-window regression is
+**not yet demonstrated fixed**. Source tests are not Windows release acceptance.
+
 Desktop packages are operating-system specific:
 
 ```text
@@ -15,9 +31,9 @@ Do **not** commit generated package folders such as `build/`, `dist/`, or `*.spe
 Suggested release asset names:
 
 ```text
-CrysDiS-Windows-v0.1.0.zip
-CrysDiS-Linux-v0.1.0.tar.gz
-CrysDiS-macOS-arm64-v0.1.0.zip
+CrysDiS-Windows-v0.3.0.zip
+CrysDiS-Linux-v0.3.0.tar.gz
+CrysDiS-macOS-arm64-v0.3.0.zip
 ```
 
 ## Dynamical Diffraction Dependencies
@@ -73,7 +89,13 @@ macOS:   ~/Library/Application Support/CrysDiS/custom_crystals.json
 
 For a new laptop or a handoff to another Codex session, use the [Windows packaging handoff](WINDOWS_PACKAGING_HANDOFF.md). It includes the interpreter setup, proven build configuration, release checks, caveats, version reference, and a ready-to-use Codex prompt.
 
-**Before the next Windows release:** read the handoff's [native-startup regression section](WINDOWS_PACKAGING_HANDOFF.md#native-startup-regression-required-before-the-next-build). A recipient could run v0.1.4 but not show v0.2.1's native window, even though its localhost interface worked. The guide records verified archive comparisons, early multiprocessing bootstrap and logging work to implement, explicit browser recovery, and required other-machine testing. The earlier handoff recorded these hardening changes as not yet implemented in the application; confirm their status before release, because the new packaging notes do not establish that this regression was fixed; successful packaging on the build laptop alone is insufficient release validation.
+**Before the next Windows release:** read the handoff's [native-startup regression section](WINDOWS_PACKAGING_HANDOFF.md#native-startup-regression-required-before-the-next-build). A recipient could run v0.1.4 but not show v0.2.1's native window, even though its localhost interface worked. Early multiprocessing dispatch, per-process diagnostics and shown/loaded timeout recovery are now implemented in `CrysDiS.py` and `CrysDiS_startup.py`. Preserve and test them; they are not an affected-machine-verified fix. The old ZIPs are diagnostic references, not reusable abTEM runtime bundles.
+
+The current `package_windows.ps1` is a minimal abTEM-aware builder. It does not
+implement the historical `-VerifyOnly`, full preflight or frozen-archive checks.
+The Windows agent should add and test the missing checks there, using the
+updated handoff. Build with Windows Python, not the Linux environment, and
+retain Windows native-window behavior rather than the Linux browser-only entry.
 
 From Windows PowerShell in this folder, create and activate an environment:
 
@@ -83,6 +105,8 @@ python -m venv .venv
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 python -m pip install -e ".[package]"
+python -m pip install -r requirements-build.txt
+python -m pip check
 ```
 
 If you already have the `crysdis` conda environment, activate it instead:
@@ -90,6 +114,8 @@ If you already have the `crysdis` conda environment, activate it instead:
 ```powershell
 conda activate crysdis
 python -m pip install -e ".[package]"
+python -m pip install -r requirements-build.txt
+python -m pip check
 ```
 
 Run normally during development:
@@ -115,7 +141,7 @@ Build the Windows package:
 If PowerShell has not activated the desired environment, point the script at a specific interpreter:
 
 ```powershell
-$env:PYTHON = "C:\Users\MaxPeng\miniconda3\envs\crysdis\python.exe"
+$env:PYTHON = (python -c "import sys; print(sys.executable)").Trim()
 .\package_windows.ps1
 Remove-Item Env:\PYTHON
 ```
@@ -128,11 +154,25 @@ dist\CrysDiS\CrysDiS.exe
 
 The build uses `assets\CrysDiS.ico` as the executable icon and bundles the full `assets\` folder, including `CrysDiS.ico` and `CrysDiS.png`.
 
-Keep `CrysDiS_animation.py`, `CrysDiS_markers.py`, and `CrysDiS_views.py` next to `CrysDiS.py` when building. The Windows script checks the Python version and installed dependencies, compiles the four original source files, and explicitly includes the three original support modules. The new dynamical diffraction modules and their packaging requirements are described in the Dynamical Diffraction Dependencies section above. After building, it checks the executable's Python archive for these modules, pywebview, and the animation/marker rendering dependencies. A failed preflight, build, or bundle check stops the script with an error.
+Keep all seven modules listed in `pyproject.toml` together, including
+`CrysDiS_abtem.py`, `CrysDiS_abtem_backend.py` and `CrysDiS_startup.py`. Transfer
+untracked files as well as committed source. The current script checks basic
+imports and PyInstaller exit status, but the broader source/module/asset checks
+must be performed separately or restored to the recipe. It collects abTEM
+resources and metadata; run the real packaged solver smoke test before release.
+
+The script currently collects the root `custom_crystals_local.json`. For the
+public release, change that source to the dedicated empty
+`packaging/custom_crystals_local.json`, keeping destination `.`. Check the
+resulting `_internal/custom_crystals_local.json`; do not delete personal data
+from the root seed or AppData to prepare a clean release.
 
 `requirements.txt` lists runtime dependencies; the `.[package]` extra in `pyproject.toml` also installs PyInstaller and pywebview for Windows desktop builds. The source `.py` files are compiled into the executable's Python archive and do not need to be copied beside the distributed executable.
 
-To repeat the dependency and bundle checks without rebuilding, run `./package_windows.ps1 -VerifyOnly` with the same Python environment.
+Do not pass `-VerifyOnly` to the current script; that mode is not implemented.
+Run the checks documented in the Windows handoff, including
+`python tests/smoke_abtem_bundle.py dist/CrysDiS/CrysDiS.exe`, and repeat against
+a freshly extracted ZIP. A separate Windows native-window test is required.
 
 For distribution, zip the whole folder:
 
@@ -147,34 +187,41 @@ Do not share only `CrysDiS.exe`, because the `--onedir` executable needs the bun
 For the new-laptop walkthrough, previous Linux failure modes, and a ready-to-use
 Codex handoff, see the [Linux Packaging Guide](LINUX_PACKAGING_GUIDE.md).
 
-These commands apply to the Linux packaging checkout that contains the Ubuntu packaging helpers such as `pack_onedir.py`, `requirements-build.txt`, and `scripts/verify_linux_bundle.sh`.
+Use the current root-level `pack_onedir.py`, `packaging/`, and `scripts/`.
+The older helper copies and archives under `docs/` are reference material, not
+the abTEM-enabled build recipe. Transfer untracked build inputs as well as Git
+changes; the full checklist is in the Linux guide.
 
-Install the normal environment first:
+Use an isolated build environment (do not recreate it if it already exists):
 
 ```bash
-conda env create -f environment.yml
-conda activate crysdis
+conda create -n crysdis-linux-build --clone crysdis
+conda activate crysdis-linux-build
 ```
 
-Install the packaging helper dependencies:
+Install/update the scientific and packaging dependencies in the active environment:
 
 ```bash
-python -m pip install -r requirements-build.txt
-```
-
-Build the Linux app folder:
-
-```bash
-python pack_onedir.py
-```
-
-The packer checks the active Python environment against `pyproject.toml`,
-`requirements.txt`, and `requirements-build.txt` before building. If dependencies
-have changed, update that environment first:
-
-```bash
+conda install -c conda-forge libstdcxx-ng libgcc-ng bzip2 tk xorg-libx11 xorg-libxdmcp xorg-libxau libxcb
 python -m pip install -r requirements.txt -r requirements-build.txt
+python -m pip check
 ```
+
+Prefer building on the oldest supported distribution. For the explicitly audited
+newer-host route on this laptop:
+
+```bash
+python pack_onedir.py --dry-run --target-glibc 2.34 --allow-newer-host
+python pack_onedir.py --target-glibc 2.34 --allow-newer-host
+```
+
+On a RHEL 9-compatible builder, `--allow-newer-host` is unnecessary. The target
+is the maximum permitted GLIBC symbol version in every bundled ELF, not a
+cross-compilation switch. The explicit newer-host opt-in does not relax that
+limit. The packer checks installed requirements, imports, clean seed data,
+Conda runtime hashes and dependency resolution, bundled ELF requirements, and
+frozen numerical/export checks including Tkinter/Tcl loading. Inspect the included
+`elf-audit.json` and `build-info.json`, then test on CAEN.
 
 Application modules are read from `[tool.setuptools].py-modules` in
 `pyproject.toml`. Keep `CrysDiS.py`, `CrysDiS_markers.py`, `CrysDiS_views.py`, and
@@ -182,7 +229,10 @@ Application modules are read from `[tool.setuptools].py-modules` in
 in the executable's Python archive, including the animation code loaded when an
 export dialog opens. Users do not need separate Python source files to run it.
 NiceGUI's scene/sortable assets, pymatgen/spglib data and libraries, and
-periodictable's scattering coefficients are bundled as well. Keep the two new abTEM modules in the checkout as well. Confirm that they are listed in `pyproject.toml` and that the Linux packer collects their dependencies and required data before releasing a dynamical diffraction build.
+periodictable's scattering coefficients are bundled as well. The module list also
+includes `CrysDiS_abtem.py`, `CrysDiS_abtem_backend.py`, and
+`CrysDiS_startup.py`. The current Linux packer collects abTEM data/dependencies and
+dispatches frozen worker processes before importing the UI.
 
 The Linux output appears at:
 
@@ -193,7 +243,8 @@ dist/CrysDiS/
 The Linux helper also verifies the bundle, writes launcher files, and creates a release archive like:
 
 ```text
-dist/CrysDiS-Linux-YYYYMMDD.tar.gz
+dist/CrysDiS-Linux-v0.3.0.tar.gz
+dist/CrysDiS-Linux-v0.3.0.tar.gz.sha256
 ```
 
 Share the `.tar.gz` archive for Linux users. This preserves executable permissions and library symlinks more reliably than a Windows-created `.zip`.
@@ -201,7 +252,8 @@ Share the `.tar.gz` archive for Linux users. This preserves executable permissio
 Linux users can run:
 
 ```bash
-tar -xzf CrysDiS-Linux-YYYYMMDD.tar.gz
+sha256sum -c CrysDiS-Linux-v0.3.0.tar.gz.sha256
+tar -xzf CrysDiS-Linux-v0.3.0.tar.gz
 cd CrysDiS
 ./run_CrysDiS.sh
 ```
@@ -221,7 +273,7 @@ For Linux packaged releases, use `run_CrysDiS.sh`, `CrysDiS.desktop`, or the ins
 To verify an existing Linux bundle manually:
 
 ```bash
-scripts/verify_linux_bundle.sh
+bash scripts/verify_linux_bundle.sh /path/to/extracted/CrysDiS
 ```
 
 Verification also runs the executable's `--verify-bundle` self-check through
@@ -231,15 +283,18 @@ temporary app-data folders and does not modify personal structures or saved view
 The Linux entry point for packaging is `packaging/linux_entry.py`; normal startup
 still calls `CrysDiS.main()`.
 
-The verification coverage described above predates the new abTEM packaging notes.
-Do not assume it verifies the dynamical diffraction solvers: confirm Linux-specific
-smoke-test coverage before release. The new notes provide explicit frozen-worker
-smoke-test commands for Windows and macOS, not Linux.
+Verification also runs both frozen abTEM solvers with Lobato and Kirkland
+potentials and thermal displacements. These are real small numerical jobs, not
+import-only checks. A successful self-check or HTTP response still does not prove
+the browser UI works on a clean supported machine. Test the extracted launcher,
+visible rendering, exports, repeated launch/close, and owned-process cleanup.
+The launcher keeps a terminal open for errors and Ctrl+C; closing a browser tab
+does not stop the server.
 
 For faster repeated local test builds after the first successful Linux build:
 
 ```bash
-python pack_onedir.py --no-clean
+python pack_onedir.py --target-glibc 2.34 --allow-newer-host --no-clean
 ```
 
 ## macOS Desktop Package

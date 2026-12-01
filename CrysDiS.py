@@ -1,5 +1,18 @@
 from __future__ import annotations
 
+if __name__ == "__main__":
+    from CrysDiS_startup import initialize, stage
+    initialize()
+    stage("Before multiprocessing worker dispatch")
+    import multiprocessing
+    multiprocessing.freeze_support()
+    import sys
+    if sys.argv[1:2] == ["--startup-error"]:
+        from CrysDiS_startup import recovery_dialog
+        recovery_dialog(sys.argv[2])
+        raise SystemExit
+    stage("Importing application")
+
 import asyncio
 import base64
 import colorsys
@@ -84,7 +97,8 @@ def system_export_folder_dialog(start_dir: Path) -> tuple[Path | None, bool]:
             if shutil.which(executable) is None:
                 continue
             try:
-                result = subprocess.run(command, capture_output=True, text=True)
+                from CrysDiS_startup import external_environment
+                result = subprocess.run(command, capture_output=True, text=True, env=external_environment())
             except OSError:
                 continue
             folder_text = result.stdout.strip()
@@ -133,7 +147,8 @@ def system_save_file_dialog(suggested: Path, extension: str) -> tuple[Path | Non
         for executable, command in commands:
             if shutil.which(executable):
                 try:
-                    result = subprocess.run(command, capture_output=True, text=True)
+                    from CrysDiS_startup import external_environment
+                    result = subprocess.run(command, capture_output=True, text=True, env=external_environment())
                     if result.returncode == 0:
                         value = result.stdout.strip()
                         return (normalize_export_path(value) if value else None), True
@@ -11380,15 +11395,32 @@ def index() -> None:
 
 def main() -> None:
     if is_desktop_mode():
+        import multiprocessing
+        if multiprocessing.current_process().name != "MainProcess":
+            return
+        from CrysDiS_startup import initialize, stage, ready, configure_native
+        initialize()
+        stage("Application imports complete")
         use_native_window = os.environ.get("CRYSDIS_NATIVE", "auto").lower() not in {"0", "false", "no"}
         native_available = importlib.util.find_spec("webview") is not None
+        native_mode = use_native_window and native_available
+        port = find_open_port()
+        stage(f"Desktop mode={'native' if native_mode else 'browser'} URL=http://127.0.0.1:{port}")
+        if native_mode:
+            configure_native(app)
+        linux_browser = not native_mode and sys.platform.startswith("linux") and getattr(sys, "frozen", False)
+        if linux_browser:
+            from CrysDiS_startup import open_linux_browser
+            app.on_startup(lambda: threading.Thread(target=open_linux_browser,
+                           args=(f"http://127.0.0.1:{port}",), daemon=True).start())
+        app.on_startup(lambda: stage("Server startup") if native_mode else ready("Browser-mode server startup"))
         ui.run(
             title="CrysDiS",
             host="127.0.0.1",
-            port=find_open_port(),
+            port=port,
             reload=False,
-            show=not (use_native_window and native_available),
-            native=use_native_window and native_available,
+            show=not native_mode and not linux_browser,
+            native=native_mode,
         )
         return
 
