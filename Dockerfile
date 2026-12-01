@@ -13,8 +13,11 @@ RUN apt-get update \
 
 COPY pyproject.toml ./
 COPY README.md ./
-COPY CrysDiS.py CrysDiS_animation.py CrysDiS_markers.py CrysDiS_views.py CrysDiS_abtem.py CrysDiS_abtem_backend.py ./
+COPY CrysDiS.py CrysDiS_animation.py CrysDiS_markers.py CrysDiS_views.py CrysDiS_abtem.py CrysDiS_abtem_backend.py CrysDiS_startup.py ./
 COPY custom_crystals_local.json ./
+
+# Fail during the build if the source list drifts from the package metadata.
+RUN python -c "from pathlib import Path; import tomllib; modules = tomllib.loads(Path('pyproject.toml').read_text())['tool']['setuptools']['py-modules']; missing = [name for name in modules if not Path(name + '.py').is_file()]; assert not missing, 'Missing application modules: ' + ', '.join(missing)"
 
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir .

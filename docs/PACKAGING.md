@@ -188,8 +188,9 @@ For the new-laptop walkthrough, previous Linux failure modes, and a ready-to-use
 Codex handoff, see the [Linux Packaging Guide](LINUX_PACKAGING_GUIDE.md).
 
 Use the current root-level `pack_onedir.py`, `packaging/`, and `scripts/`.
-The older helper copies and archives under `docs/` are reference material, not
-the abTEM-enabled build recipe. Transfer untracked build inputs as well as Git
+`pack_onedir.py` is for Linux, not Windows; the obsolete duplicate in `docs/`
+has been removed. The older helper archives under `docs/` are reference material,
+not the abTEM-enabled build recipe. Transfer untracked build inputs as well as Git
 changes; the full checklist is in the Linux guide.
 
 Use an isolated build environment (do not recreate it if it already exists):

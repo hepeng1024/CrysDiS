@@ -73,6 +73,22 @@ https://crysdis.onrender.com
 
 Render-style deployments may provide a `PORT` environment variable. The app should respect this for hosted deployment.
 
+The Docker image must contain every application module listed under
+`[tool.setuptools].py-modules` in `pyproject.toml`, including `CrysDiS_startup.py`.
+The startup helper is imported even in hosted mode; its desktop diagnostics stay
+inactive there. Adding a file to Git alone does not include it in an image with
+an explicit `COPY` list. Update that list when adding modules. A build-time
+check now rejects missing modules before dependency installation; regression
+checks can be run without Docker using:
+
+```bash
+python -m unittest discover -s tests -p test_docker_packaging.py -v
+```
+
+If deployment exits with `ModuleNotFoundError: No module named 'CrysDiS_startup'`,
+use the corrected Dockerfile and rebuild/redeploy the image. This is a missing
+source file in the container, not a missing pip dependency or a glibc problem.
+
 For the web deployment, keep desktop-only dependencies such as `pywebview` and packaging-only dependencies such as `pyinstaller` out of the normal web/runtime dependency path when possible. They can remain in optional packaging dependencies for desktop builds.
 
 A recommended `pyproject.toml` dependency layout is:
