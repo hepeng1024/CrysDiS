@@ -24,10 +24,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[package]"
+          python -m pip check
 
       - name: Build macOS app
         run: |
           bash package_macos.sh
+
+      - name: Test packaged dynamical calculations
+        run: |
+          python tests/smoke_abtem_bundle.py dist/CrysDiS.app/Contents/MacOS/CrysDiS
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
