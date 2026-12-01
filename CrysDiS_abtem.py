@@ -17,8 +17,11 @@ import time
 import weakref
 import zipfile
 from dataclasses import asdict
+from datetime import datetime, timezone
+from ipaddress import ip_address
 from itertools import product
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 import plotly.graph_objects as go
@@ -456,7 +459,7 @@ app.on_shutdown(close_jobs)
 class SimulationJob:
     """Own one subprocess and release its server-wide capacity on every exit path."""
 
-    def __init__(self, spec, prepare_only=False):
+    def __init__(self, spec, prepare_only=False, *, autosave_name=None, autosave_folder=None):
         if not _JOB_SLOT.acquire(blocking=False):
             raise ValueError("Another dynamical simulation is running on this server. Please try again after it finishes.")
         self.closed = False
@@ -467,7 +470,12 @@ class SimulationJob:
         try:
             self.directory = tempfile.TemporaryDirectory(prefix="crysdis-saed-")
             self.path = Path(self.directory.name)
-            backend.write_json(self.path / "request.json", {"spec": asdict(spec), "prepare_only": prepare_only})
+            self.autosave_download = bool(autosave_name and autosave_folder is None and not prepare_only)
+            self.autosave_name = autosave_name
+            self.autosave_path = ((autosave_folder or self.path) / autosave_name
+                                  if autosave_name and not prepare_only else None)
+            backend.write_json(self.path / "request.json", {"spec": asdict(spec), "prepare_only": prepare_only,
+                "autosave_path": str(self.autosave_path) if self.autosave_path else None})
             command = ([sys.executable, "--abtem-worker", str(self.path)] if getattr(sys, "frozen", False)
                        else [sys.executable, str(Path(backend.__file__).resolve()), str(self.path)])
             env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
@@ -766,10 +774,25 @@ class DynamicalWorkspace:
                         self.run_button = ui.button("Run", icon="play_arrow", on_click=lambda: self.start(False)).props("dense")
                         self.cancel_button = ui.button("Cancel", icon="stop", on_click=self.cancel).props("flat dense")
                         self.cancel_button.disable()
+                        self.autosave = ui.checkbox("Auto save after calculation", value=False,
+                            on_change=lambda _: self.update_autosave_controls()).tooltip(
+                            "Save a complete result project after each successful Run, including every series frame. "
+                            "Prepare, cancelled jobs and failed calculations are not autosaved. This is not a progress checkpoint.")
                         ui.space()
                         self.result_badge = ui.label("No calculation").classes("text-sm")
                         self.export_button = ui.button("Export", icon="download", on_click=self.open_export_dialog).props("outline dense")
                         self.export_button.disable()
+                    with ui.column().classes("w-full gap-1"):
+                        with ui.row().classes("w-full items-center no-wrap gap-2") as self.autosave_destination_row:
+                            self.autosave_folder = ui.input("Autosave folder", value=str(Path.home() / "Downloads")) \
+                                .props("outlined dense").classes("grow min-w-0")
+                            self.autosave_browse = ui.button(icon="folder_open", on_click=self.choose_autosave_folder) \
+                                .props("flat round aria-label='Choose autosave folder'").tooltip("Choose autosave folder")
+                        self.autosave_browser_note = ui.label("Browser download destination").classes("text-sm").tooltip(
+                            "Your browser controls the destination and any Save As prompt. Keep this page open until the download completes. "
+                            "Use the local desktop app to save directly to a chosen folder without a completion-time prompt.")
+                        self.autosave_status = ui.label("").classes("saed-status text-sm")
+                        self.update_autosave_controls()
                     self.progress = ui.linear_progress(value=0, show_value=False).classes("w-full")
                     self.status = ui.label("Ready").classes("saed-status text-sm")
                     self.warnings = ui.label("").classes("saed-status text-warning text-sm")
@@ -921,8 +944,8 @@ class DynamicalWorkspace:
             with self.section("Thermal & site disorder", "blur_on"):
                 with ui.element("div").classes("saed-fields"):
                     self.check("thermal", "Thermal displacements", "Multislice averages frozen-phonon intensities; Bloch waves applies Debye-Waller damping to the coherent potential. Neither produces energy-resolved phonon spectra.")
-                    self.number("sigma_angstrom", "RMS displacement", 0, 1, "\u00c5", tip="Standard deviation along each Cartesian direction, not a temperature or a crystallographic B factor.")
-                    self.number("configurations", "Configurations", 1, 128, integer=True, tip="Number of independent whole-specimen thermal/chemical snapshots. Multislice averages their diffraction intensities, not their atomic positions or wave amplitudes.").set_enabled(self.values["method"] == "multislice")
+                    self.number("sigma_angstrom", "RMS displacement", 0, backend.MAX_SIGMA_ANGSTROM, "\u00c5", tip="Standard deviation along each Cartesian direction, not a temperature or a crystallographic B factor.")
+                    self.number("configurations", "Configurations", 1, backend.MAX_CONFIGURATIONS, integer=True, tip="Number of independent whole-specimen thermal/chemical snapshots. Multislice averages their diffraction intensities, not their atomic positions or wave amplitudes.").set_enabled(self.values["method"] == "multislice")
                     sigma_text = self.values["element_sigmas"]
                     if not isinstance(sigma_text, str):
                         sigma_text = json.dumps(sigma_text)
@@ -1160,6 +1183,7 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
             spec, result = await asyncio.to_thread(backend.read_project, await event.file.read())
             self.values = asdict(spec)
             self.result = result
+            self.autosave_status.set_text("")
             self.frame = 0
             self.build_controls()
             self.project_dialog.close()
@@ -1190,6 +1214,7 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
 
     def clear_result(self):
         self.result = None
+        self.autosave_status.set_text("")
         self.frame = 0
         self.close_preview_dialog()
         self.preview_meta = None
@@ -1222,7 +1247,10 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
             if self.job or self.exporting:
                 return
             self.job_spec = self.spec()
-            self.job = SimulationJob(self.job_spec, prepare_only)
+            name, folder = self.autosave_destination() if self.autosave.value and not prepare_only else (None, None)
+            self.job = SimulationJob(self.job_spec, prepare_only, autosave_name=name, autosave_folder=folder)
+            self.autosave_status.set_text("Autosave pending" if name else "")
+            self.update_autosave_controls()
             self.controls.props("inert").style("opacity:0.6")
             self.run_button.disable()
             self.prepare_button.disable()
@@ -1238,6 +1266,8 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
             self.show_job_error(str(exc))
 
     def show_job_error(self, message):
+        if self.autosave_status.text == "Autosave pending":
+            self.autosave_status.set_text("Calculation failed; no result was autosaved.")
         self.status.set_text(message)
         self.job_message.set_text(message)
         self.job_log.set_value(True)
@@ -1261,6 +1291,7 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
             if status["state"] == "error":
                 self.show_job_error(status["stage"])
             else:
+                self.handle_autosave_result(job, status)
                 meta, arrays = job.result()
                 if meta["prepared_only"]:
                     self.configure_specimen_series(None)
@@ -1285,10 +1316,93 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
         self.run_button.set_enabled(self.available)
         self.prepare_button.set_enabled(self.available)
         self.cancel_button.disable()
+        self.update_autosave_controls()
 
     def cancel(self):
         self.finish_job()
         self.status.set_text("Cancelled; previous result retained")
+        if self.autosave_status.text == "Autosave pending":
+            self.autosave_status.set_text("Cancelled; no autosave was requested after cancellation.")
+
+    def local_autosave_allowed(self):
+        from CrysDiS import is_hosted_mode, direct_file_exports_enabled
+        if is_hosted_mode():
+            return False
+        if direct_file_exports_enabled():
+            return True
+        try:
+            return ip_address(self.client.ip).is_loopback
+        except (ValueError, TypeError, RuntimeError):
+            return False
+
+    def update_autosave_controls(self):
+        local = self.local_autosave_allowed()
+        self.autosave.set_enabled(self.job is None)
+        self.autosave_destination_row.set_visibility(bool(self.autosave.value and local))
+        if self.job:
+            self.autosave_destination_row.props("inert")
+        else:
+            self.autosave_destination_row.props(remove="inert")
+        self.autosave_browser_note.set_visibility(bool(self.autosave.value and not local))
+
+    async def choose_autosave_folder(self):
+        if self.job or not self.local_autosave_allowed():
+            return
+        from CrysDiS import normalize_export_path, system_export_folder_dialog
+        start = normalize_export_path(self.autosave_folder.value)
+        if not start.is_dir():
+            start = Path.home()
+        folder, available = None, False
+        window = app.native.main_window
+        if window is not None:
+            try:
+                import webview
+                dialog_type = webview.FileDialog.FOLDER if hasattr(webview, "FileDialog") else webview.FOLDER_DIALOG
+                result = await window.create_file_dialog(dialog_type=dialog_type, directory=str(start))
+                folder = Path(result[0] if isinstance(result, (list, tuple)) else result) if result else None
+                available = True
+            except Exception:
+                pass
+        if not available:
+            folder, available = await asyncio.to_thread(system_export_folder_dialog, start)
+        if folder is not None:
+            self.autosave_folder.set_value(str(folder))
+        elif not available:
+            ui.notify("Folder picker unavailable. Enter the path in Autosave folder.", type="warning")
+
+    def autosave_destination(self):
+        name = (f"{self.safe_name(self.job_spec.source['name'])}_saed_"
+                f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{uuid4().hex[:8]}.saed.zip")
+        if not self.local_autosave_allowed():
+            return name, None
+        from CrysDiS import normalize_export_path
+        folder = normalize_export_path(self.autosave_folder.value)
+        if not str(self.autosave_folder.value or "").strip() or not folder.is_absolute():
+            raise ValueError("Choose an absolute autosave folder path before running the calculation.")
+        folder.mkdir(parents=True, exist_ok=True)
+        # Fail early for an unwritable destination, before a potentially long calculation.
+        with tempfile.TemporaryFile(dir=folder) as probe:
+            probe.write(b"CrysDiS autosave check")
+            probe.flush()
+        return name, folder
+
+    def handle_autosave_result(self, job, status):
+        saved = status.get("autosave")
+        if not saved:
+            if self.autosave_status.text == "Autosave pending":
+                self.autosave_status.set_text("No autosave was produced. Use Save project to retain this result.")
+            return
+        try:
+            if saved["state"] != "saved":
+                raise OSError(saved.get("message", "Unknown save error"))
+            if job.autosave_download:
+                ui.download(job.autosave_path.read_bytes(), job.autosave_name)
+                self.autosave_status.set_text(f"Download requested: {job.autosave_name}")
+            else:
+                self.autosave_status.set_text(f"Saved: {saved['path']}")
+        except Exception as exc:
+            self.autosave_status.set_text(f"Autosave failed: {exc}. Result retained; use Save project to retry.")
+            ui.notify(self.autosave_status.text, type="warning", timeout=0, close_button=True)
 
     def dispose(self):
         self.specimen_request += 1

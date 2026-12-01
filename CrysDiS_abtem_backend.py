@@ -13,6 +13,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 import time
 import traceback
 import zipfile
@@ -28,6 +29,8 @@ MAX_ATOMS = 10_000_000
 MAX_FRAMES = 101
 MAX_WORKERS = 16
 MAX_MEMORY_MB = 10240
+MAX_SIGMA_ANGSTROM = 10
+MAX_CONFIGURATIONS = 1024
 MAX_CELL_SEARCH = 100
 MAX_AFFINE_PERCENT = 100
 AFFINE_NUMERICAL_TOLERANCE_PERCENT = 1e-4
@@ -96,7 +99,7 @@ class SimulationSpec:
                 raise ValueError(f"Invalid {key.replace('_', ' ')}.")
         bounds = {"voltage_kv": (20, 1000), "thickness_nm": (.01, 1000), "sampling_angstrom": (.02, 1),
                   "slice_angstrom": (.05, 10), "max_angle_mrad": (1, 250), "g_max_inv_nm": (1, 100),
-                  "sg_max_inv_nm": (.001, 10), "sigma_angstrom": (0, 1), "precession_mrad": (0, 100),
+                  "sg_max_inv_nm": (.001, 10), "sigma_angstrom": (0, MAX_SIGMA_ANGSTROM), "precession_mrad": (0, 100),
                   "max_transform_percent": (0, MAX_AFFINE_PERCENT), "roll_deg": (-3600, 3600)}
         for key, (low, high) in bounds.items():
             value = float(getattr(self, key))
@@ -105,7 +108,7 @@ class SimulationSpec:
             setattr(self, key, value)
         for key, low, high in (("series_count", 2, MAX_FRAMES), ("precession_steps", 3, 180),
                                ("repeat_x", 1, 20), ("repeat_y", 1, 20), ("max_repetitions", 1, MAX_CELL_SEARCH),
-                               ("configurations", 1, 128), ("seed", 0, 2**31-1), ("workers", 1, MAX_WORKERS),
+                               ("configurations", 1, MAX_CONFIGURATIONS), ("seed", 0, 2**31-1), ("workers", 1, MAX_WORKERS),
                                ("max_beams", 10, 6000), ("memory_mb", 128, MAX_MEMORY_MB)):
             value = float(getattr(self, key))
             if not math.isfinite(value) or value != int(value) or not low <= value <= high:
@@ -136,8 +139,8 @@ class SimulationSpec:
             raise ValueError("Element displacements must be a JSON object.")
         for symbol, sigma in self.element_sigmas.items():
             a = np.asarray(sigma, dtype=float)
-            if a.shape not in ((), (3,)) or not np.isfinite(a).all() or np.any(a < 0) or np.any(a > 1):
-                raise ValueError(f"Invalid displacement for {symbol}: use 0 to 1 \u00c5, or an x/y/z triplet.")
+            if a.shape not in ((), (3,)) or not np.isfinite(a).all() or np.any(a < 0) or np.any(a > MAX_SIGMA_ANGSTROM):
+                raise ValueError(f"Invalid displacement for {symbol}: use 0 to {MAX_SIGMA_ANGSTROM} \u00c5, or an x/y/z triplet.")
         validate_source(self.source)
 
 
@@ -753,6 +756,29 @@ def write_json(path: Path, value):
     os.replace(temp, path)
 
 
+def autosave_project(folder: Path, destination: Path, spec: SimulationSpec) -> None:
+    """Package completed worker files without duplicating the numerical arrays in RAM."""
+    if destination.exists():
+        raise FileExistsError(f"Autosave will not replace an existing file: {destination}")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".crysdis-", suffix=".partial", delete=False) as output:
+            temporary = Path(output.name)
+            with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
+                archive.writestr("experiment.json", json.dumps(
+                    {"format": PROJECT_FORMAT, "version": 1, "spec": asdict(spec)}, allow_nan=False))
+                archive.write(folder / "result.json", "result.json")
+                archive.write(folder / "arrays.npz", "arrays.npz", compress_type=zipfile.ZIP_STORED)
+            output.flush()
+            os.fsync(output.fileno())
+        if destination.exists():
+            raise FileExistsError(f"Autosave will not replace an existing file: {destination}")
+        os.replace(temporary, destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def worker_main(folder: str | Path) -> None:
     folder = Path(folder)
     def report(stage, progress=0.):
@@ -760,10 +786,20 @@ def worker_main(folder: str | Path) -> None:
     try:
         request = json.loads((folder / "request.json").read_text())
         report("Loading abTEM")
-        meta, arrays = simulate(SimulationSpec.from_dict(request["spec"]), report, request.get("prepare_only", False))
+        spec = SimulationSpec.from_dict(request["spec"])
+        meta, arrays = simulate(spec, report, request.get("prepare_only", False))
         np.savez_compressed(folder / "arrays.npz", **arrays)
         write_json(folder / "result.json", meta)
-        write_json(folder / "status.json", {"state": "complete", "stage": "Complete", "progress": 1.})
+        status = {"state": "complete", "stage": "Complete", "progress": 1.}
+        if request.get("autosave_path") and not meta["prepared_only"]:
+            report("Saving result project", 1.)
+            try:
+                destination = Path(request["autosave_path"])
+                autosave_project(folder, destination, spec)
+                status["autosave"] = {"state": "saved", "path": str(destination)}
+            except Exception as exc:
+                status["autosave"] = {"state": "error", "message": str(exc)}
+        write_json(folder / "status.json", status)
     except Exception as exc:
         (folder / "traceback.txt").write_text(traceback.format_exc())
         write_json(folder / "status.json", {"state": "error", "stage": str(exc), "progress": 0.})
