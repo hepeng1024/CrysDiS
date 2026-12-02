@@ -33,6 +33,9 @@ MAX_SIGMA_ANGSTROM = 10
 MAX_CONFIGURATIONS = 1024
 MAX_CELL_SEARCH = 100
 MAX_AFFINE_PERCENT = 100
+MAX_MULTISLICE_GRID = 16384
+MAX_AUTO_REPEATS = 4096
+DETECTOR_GRID_TARGETS = (128, 256, 512, 1024, 2048, 4096)
 AFFINE_NUMERICAL_TOLERANCE_PERCENT = 1e-4
 AFFINE_COMPARISON_EPS_PERCENT = 1e-7
 
@@ -59,6 +62,9 @@ class SimulationSpec:
     projection: str = "finite"
     repeat_x: int = 3
     repeat_y: int = 3
+    auto_square_pixels: bool = False
+    detector_grid_target: int = 128
+    max_grid_points: int = 4096
     max_repetitions: int = 6
     allow_transform: bool = False
     max_transform_percent: float = .5
@@ -93,6 +99,7 @@ class SimulationSpec:
         choices = {"method": ("bloch", "multislice"), "experiment": ("single", "thickness", "rotation", "precession"),
                    "rotation_axis": ("x", "y", "z"), "parametrization": ("lobato", "kirkland"),
                    "projection": ("finite", "infinite"), "precision": ("float32", "float64"),
+                   "detector_grid_target": DETECTOR_GRID_TARGETS,
                    "occupancy_mode": ("auto", "average", "sampled"), "centering": ("P", "F", "I", "A", "B", "C", "auto")}
         for key, allowed in choices.items():
             if getattr(self, key) not in allowed:
@@ -108,13 +115,14 @@ class SimulationSpec:
             setattr(self, key, value)
         for key, low, high in (("series_count", 2, MAX_FRAMES), ("precession_steps", 3, 180),
                                ("repeat_x", 1, 20), ("repeat_y", 1, 20), ("max_repetitions", 1, MAX_CELL_SEARCH),
+                               ("max_grid_points", 32, MAX_MULTISLICE_GRID),
                                ("configurations", 1, MAX_CONFIGURATIONS), ("seed", 0, 2**31-1), ("workers", 1, MAX_WORKERS),
                                ("max_beams", 10, 6000), ("memory_mb", 128, MAX_MEMORY_MB)):
             value = float(getattr(self, key))
             if not math.isfinite(value) or value != int(value) or not low <= value <= high:
                 raise ValueError(f"{key.replace('_', ' ')} must be an integer between {low} and {high}.")
             setattr(self, key, int(value))
-        for name in ("thermal", "allow_transform"):
+        for name in ("thermal", "allow_transform", "auto_square_pixels"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"Invalid {name} switch.")
         for key in ("zone", "horizontal"):
@@ -216,6 +224,91 @@ def site_component_indices(source):
     return [groups[site_key(site["fractional"])] for site in source["sites"]]
 
 
+def beam_sampling_info(voltage_kv, sampling_angstrom=None):
+    """abTEM's relativistic relation/constants, without importing its engine in the UI."""
+    from ase import units
+    energy = float(voltage_kv) * 1000
+    if not math.isfinite(energy) or energy <= 0:
+        raise ValueError("Voltage must be finite and positive.")
+    wavelength = (units._hplanck * units._c
+                  / math.sqrt(energy * (2 * units._me * units._c**2 / units._e + energy))
+                  / units._e * 1e10)
+    info = dict(wavelength_angstrom=wavelength)
+    if sampling_angstrom is not None:
+        sampling = float(sampling_angstrom)
+        if not math.isfinite(sampling) or sampling <= 0:
+            raise ValueError("XY sampling must be finite and positive.")
+        kmax = 1 / (3 * sampling)
+        alpha = 1000 * wavelength * kmax
+        info.update(kmax_inv_nm=10 * kmax, alpha_circle_mrad=alpha, alpha_square_mrad=alpha / math.sqrt(2))
+    return info
+
+
+def detector_grid_shape(lengths_angstrom, angle_mrad, voltage_kv):
+    qmax = angle_mrad / (1000 * beam_sampling_info(voltage_kv)["wavelength_angstrom"])
+    # abTEM diffraction_patterns defaults to odd parity, keeping (000) centered.
+    return (2 * np.ceil(qmax * np.asarray(lengths_angstrom[:2])).astype(int) + 1)
+
+
+def multislice_memory_bytes(spec, grid, detector_grid):
+    frames = spec.series_count if spec.experiment in {"rotation", "thickness"} else 1
+    working = int(np.prod(grid)) * (16 if spec.precision == "float64" else 8) * 16 * spec.workers
+    output = int(np.prod(detector_grid)) * 8 * frames
+    return working, working + 2 * output
+
+
+def square_pixel_repeats(spec, lengths, atoms_per_repeat, nz):
+    """Search physical tiling, without interpolating intensities or straining a cell."""
+    xy = np.asarray(lengths[:2], dtype=float)
+    info = beam_sampling_info(spec.voltage_kv, spec.sampling_angstrom)
+    wavelength = info["wavelength_angstrom"]
+    # A square detector must fit inside the multislice antialias circle.
+    safe_angle = info["alpha_square_mrad"]
+    if spec.max_angle_mrad > safe_angle:
+        raise ValueError(f"Square-pixel search: Detector semi-angle {spec.max_angle_mrad:g} mrad exceeds "
+                         f"the conservative alias-free square limit ({safe_angle:.4g} mrad) at this XY sampling. "
+                         f"The circular cutoff is {safe_angle * math.sqrt(2):.4g} mrad; dividing by sqrt(2) keeps "
+                         "all four detector corners inside that circle. "
+                         "Use finer XY sampling or a smaller detector semi-angle.")
+    maximum = np.minimum(np.floor(spec.max_grid_points * spec.sampling_angstrom / xy).astype(int), MAX_AUTO_REPEATS)
+    if np.any(maximum < 1):
+        raise ValueError("Square-pixel search: even one orthogonal repeat exceeds the real-space grid limit. "
+                         "Use a smaller cell/orientation or coarser XY sampling.")
+    ys = np.arange(1, maximum[1] + 1)
+    ly = xy[1] * ys
+    gy = np.ceil(ly / spec.sampling_angstrom).astype(int)
+    qmax = spec.max_angle_mrad / (1000 * wavelength)
+    dy = 2 * np.ceil(qmax * ly).astype(int) + 1
+    frames = spec.series_count if spec.experiment in {"rotation", "thickness"} else 1
+    bytes_per_grid = (16 if spec.precision == "float64" else 8) * 16 * spec.workers
+    best = None
+    for x in range(1, int(maximum[0]) + 1):
+        lx = xy[0] * x
+        gx = math.ceil(lx / spec.sampling_angstrom)
+        dx = 2 * math.ceil(qmax * lx) + 1
+        memory = gx * gy * bytes_per_grid + dx * dy * 16 * frames
+        allowed = ((atoms_per_repeat * nz * x * ys <= MAX_ATOMS) &
+                   (memory <= spec.memory_mb * 1024**2) & (dy <= gy) & (dx <= gx))
+        # Favor equal reciprocal steps as well as the requested number of samples.
+        score = (4 * np.log(lx / ly)**2 + np.log(dx / spec.detector_grid_target)**2
+                 + np.log(dy / spec.detector_grid_target)**2)
+        score[~allowed] = np.inf
+        index = int(np.argmin(score))
+        candidate = (float(score[index]), x * int(ys[index]), x, int(ys[index]))
+        if np.isfinite(candidate[0]) and (best is None or candidate < best):
+            best = candidate
+    if best is None:
+        raise ValueError("Square-pixel search found no tiling within the atom, grid and memory limits. "
+                         "Reduce thickness/series size or workers, or raise Memory budget only if RAM permits.")
+    repeats = best[2:]
+    extent = xy * repeats
+    shape = detector_grid_shape(extent, spec.max_angle_mrad, spec.voltage_kv)
+    return repeats, dict(target=spec.detector_grid_target, detector_grid=shape.tolist(),
+        reciprocal_step_inv_nm=(10 / extent).tolist(),
+        pixel_aspect_ratio=float(max(extent) / min(extent)),
+        target_reached=bool(np.max(abs(shape / spec.detector_grid_target - 1)) <= .05))
+
+
 def prepare_multislice(spec: SimulationSpec, atoms, *, include_geometry=False):
     import abtem
     from ase import Atoms
@@ -254,23 +347,31 @@ def prepare_multislice(spec: SimulationSpec, atoms, *, include_geometry=False):
                          "No simulation was run for this specimen orientation.")
     target = (spec.series_stop if spec.experiment == "thickness" else spec.thickness_nm) * 10
     nz = max(1, math.ceil(target / orthogonal.cell[2, 2]))
-    if len(orthogonal) * spec.repeat_x * spec.repeat_y * nz > MAX_ATOMS:
+    repeats = (spec.repeat_x, spec.repeat_y)
+    search = None
+    if spec.auto_square_pixels:
+        repeats, search = square_pixel_repeats(spec, orthogonal.cell.lengths(), len(orthogonal), nz)
+    if len(orthogonal) * repeats[0] * repeats[1] * nz > MAX_ATOMS:
         raise ValueError(f"Prepared slab would exceed {MAX_ATOMS:,} atoms before the thickness cut. Reduce thickness or lateral repetitions.")
-    slab = orthogonal * (spec.repeat_x, spec.repeat_y, nz)
-    slab = slab[slab.positions[:, 2] < target - 1e-7]
-    slab.cell[2, 2] = target
-    if not len(slab):
-        raise ValueError("The selected slab contains no atoms.")
-    grid = np.ceil(slab.cell.lengths()[:2] / spec.sampling_angstrom).astype(int)
+    extent = orthogonal.cell.lengths()[:2] * repeats
+    grid = np.ceil(extent / spec.sampling_angstrom).astype(int)
+    detector_grid = detector_grid_shape(extent, spec.max_angle_mrad, spec.voltage_kv)
     slices = math.ceil(target / spec.slice_angstrom)
-    if max(grid) > 4096 or slices > 20000:
-        raise ValueError(f"Requested grid/slices are too large ({grid.tolist()}, {slices} slices). Use coarser sampling or a smaller slab.")
-    memory = int(np.prod(grid)) * (16 if spec.precision == "float64" else 8) * 16 * spec.workers
+    if max(grid) > spec.max_grid_points or slices > 20000:
+        raise ValueError(f"Requested grid/slices are too large ({grid.tolist()}, {slices} slices). "
+                         f"The FFT grid edge limit is {spec.max_grid_points}. Use coarser sampling or a smaller slab; "
+                         "raise the grid limit only if the memory/atom budgets also permit it.")
+    memory, _ = multislice_memory_bytes(spec, grid, detector_grid)
     if memory > spec.memory_mb * 1024**2:
         raise ValueError(f"Estimated multislice working memory {memory / 1024**2:.0f} MB exceeds the "
                          f"{spec.memory_mb} MB budget (grid {grid[0]} x {grid[1]}, {spec.workers} CPU workers). "
                          "Increase XY sampling for a coarser grid, decrease Repeat x/y or CPU workers, "
                          "or raise Memory budget only if sufficient RAM is available.")
+    slab = orthogonal * (*repeats, nz)
+    slab = slab[slab.positions[:, 2] < target - 1e-7]
+    slab.cell[2, 2] = target
+    if not len(slab):
+        raise ValueError("The selected slab contains no atoms.")
     details = {
         "affine_adjustment_percent": change, "affine_matrix": affine.tolist(), "grid": grid.tolist(),
         "oriented_cell_nm": (atoms.cell.array / 10).tolist(),
@@ -278,6 +379,9 @@ def prepare_multislice(spec: SimulationSpec, atoms, *, include_geometry=False):
         "slab_cell_nm": (slab.cell.array / 10).tolist(),
         "slices": slices, "working_memory_estimate_mb": round(memory / 1024**2, 1), "disordered": disordered,
         "configurations": spec.configurations if spec.thermal or disordered else 1}
+    details.update(repeat_xy=list(repeats), detector_grid_estimate=detector_grid.tolist())
+    if search is not None:
+        details["square_pixel_search"] = search
     if include_geometry:
         details["repeat_preview"] = preview_atoms(orthogonal, spec.source)
     return slab, atoms.cell.array @ affine, populations, details
@@ -376,7 +480,7 @@ def specimen_frame_meta(meta, index):
         details["slab_cell_nm"] = preview["cell_nm"]
         full_thickness = geometry["preflight"]["slab_cell_nm"][2][2]
         details["slices"] = round(frame["thickness_nm"] / full_thickness * geometry["preflight"]["slices"])
-    result = dict(meta, preview=preview, preview_preflight=details, preview_angle_deg=frame["angle_deg"],
+    result = dict(meta, preview=preview, preview_repeat=geometry["preview"], preview_preflight=details, preview_angle_deg=frame["angle_deg"],
                   preview_thickness_nm=frame["thickness_nm"])
     counts = meta.get("configuration_atom_counts")
     if counts:
@@ -471,11 +575,27 @@ def _simulate(spec, report, prepare_only):
                 records.append((result.miller_indices, values[ti], coords[min(ti, len(coords)-1)]))
                 meta["frames"].append({"thickness_nm": float(thickness / 10), "angle_deg": float(angle)})
         else:
-            slab, reference_cell, populations, details = prepare_multislice(spec, oriented, include_geometry=inspect_series)
+            slab, reference_cell, populations, details = prepare_multislice(spec, oriented, include_geometry=True)
             repeat_preview = details.pop("repeat_preview", None)
             meta["preflight"] = details
+            if spec.auto_square_pixels:
+                search = details["square_pixel_search"]
+                rx, ry = details["repeat_xy"]
+                nx, ny = search["detector_grid"]
+                message = (f"Square-pixel search: Repeat X = {rx}, Repeat Y = {ry}; estimated detector image "
+                           f"at selected semi-angle {spec.max_angle_mrad:g} mrad: {nx} x {ny} "
+                           f"({nx * ny:,} pixels total); target {search['target']} x {search['target']}; "
+                           f"pixel aspect ratio {search['pixel_aspect_ratio']:.5g}.")
+                report(message, angle_index / len(angles))
+                if not search["target_reached"]:
+                    meta["warnings"].append(message + " Target not reached within 5% in both dimensions. "
+                        "The search balances square pixels and target dimensions using integer Repeat X/Y, "
+                        "subject to atom, FFT grid and memory limits. This is not necessarily a memory shortage. "
+                        "These dimensions are for the selected detector semi-angle, not the maximum allowed angle. "
+                        "No image upscaling was used. Review Prepared cell for the chosen tiling and resource estimates.")
             if angle_index == 0:
                 meta["preview"] = preview_atoms(slab, spec.source)
+                meta["preview_repeat"] = repeat_preview
                 meta["preview_angle_deg"] = float(angle)
                 meta["preview_preflight"] = details
             if details["affine_adjustment_percent"] > AFFINE_NUMERICAL_TOLERANCE_PERCENT:
@@ -496,13 +616,13 @@ def _simulate(spec, report, prepare_only):
             if inspect_series:
                 geometry_index = len(meta["specimen_geometries"])
                 meta["specimen_geometries"].append(dict(preview=repeat_preview, preflight=details,
-                                                        repeat_xy=[spec.repeat_x, spec.repeat_y]))
+                                                        repeat_xy=details["repeat_xy"]))
             nslices = details["slices"]
             selected = tuple(sorted({int(round(t / (slab.cell[2, 2] / nslices))) - 1 for t in thicknesses}))
             # Exit indices -1 and n-1 mean the entrance and the exit of slice n.
             stored_frames = len(selected) * (len(angles) if spec.experiment == "rotation" else 1)
-            output_bytes = int(np.prod(details["grid"])) * 8 * stored_frames
-            working_bytes = details["working_memory_estimate_mb"] * 1024**2
+            output_bytes = int(np.prod(details["detector_grid_estimate"])) * 8 * stored_frames
+            working_bytes, _ = multislice_memory_bytes(spec, details["grid"], details["detector_grid_estimate"])
             if working_bytes + 2 * output_bytes > spec.memory_mb * 1024**2:
                 raise ValueError(f"Estimated multislice workspace plus detector output "
                                  f"{(working_bytes + 2 * output_bytes) / 1024**2:.0f} MB exceeds the "
@@ -658,6 +778,8 @@ def validate_result(meta, arrays):
         if a.dtype.kind not in "fiu" or not np.isfinite(a).all():
             raise ValueError("Numerical results must contain finite numeric arrays.")
     validate_preview(meta.get("preview", {}), meta["spec"]["source"])
+    if "preview_repeat" in meta:
+        validate_preview(meta["preview_repeat"], meta["spec"]["source"])
     geometries, frames = meta.get("specimen_geometries"), meta.get("specimen_frames")
     if geometries is not None or frames is not None:
         precession = meta["spec"]["experiment"] == "precession"
@@ -671,7 +793,8 @@ def validate_result(meta, arrays):
                 raise ValueError("Invalid specimen series cell.")
             if meta["method"] == "multislice":
                 repeats = geometry.get("repeat_xy", [])
-                if (len(repeats) != 2 or any(type(r) is not int or not 1 <= r <= 20 for r in repeats)
+                repeat_limit = MAX_AUTO_REPEATS if meta["spec"].get("auto_square_pixels", False) else 20
+                if (len(repeats) != 2 or any(type(r) is not int or not 1 <= r <= repeat_limit for r in repeats)
                         or "source_indices" not in geometry["preview"]
                         or not np.allclose(cell, np.diag(np.diag(cell))) or np.any(np.diag(cell) <= 0)):
                     raise ValueError("Invalid specimen repeat geometry.")

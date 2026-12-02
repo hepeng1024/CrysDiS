@@ -20,6 +20,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from ipaddress import ip_address
 from itertools import product
+from math import ceil
 from pathlib import Path
 from uuid import uuid4
 
@@ -545,6 +546,60 @@ def display_values(values, scale="log", floor=1e-8):
     return values
 
 
+def contrast_domain(values, scale, floor, limits=None):
+    """Color limits in transformed units; input limits are linear intensities."""
+    if limits is None:
+        finite = np.asarray(values)[np.isfinite(values)]
+        low = max(0., float(finite.min(initial=0.)))
+        high = max(float(finite.max(initial=0.)), floor)
+    else:
+        low, high = map(float, limits)
+        if not np.isfinite([low, high]).all() or not 0 <= low < high:
+            raise ValueError("Intensity limits require 0 <= minimum < maximum.")
+    bounds = display_values([low, high], scale, floor)
+    if bounds[1] <= bounds[0]:
+        bounds[1] = bounds[0] + max(abs(bounds[0]) * 1e-6, 1e-12)
+    return bounds
+
+
+def detector_display(values, qx, qy, sigma=0., direct=True):
+    """Blur linear intensity, never the log values or the stored simulation."""
+    from scipy.ndimage import gaussian_filter
+    output = np.maximum(np.asarray(values, dtype=float), 0.).copy()
+    if not direct:
+        output[np.argmin(abs(qx)), np.argmin(abs(qy))] = 0.
+    if sigma > 0:
+        output = gaussian_filter(output, sigma=float(sigma), mode="reflect")
+    return output
+
+
+def detector_axis_range(coordinates):
+    """Outer pixel edges from saved reciprocal-space pixel-center coordinates."""
+    q = np.asarray(coordinates, dtype=float)
+    if len(q) < 2:
+        return None  # One center alone does not define the pixel width.
+    edges = (float(q[0] - (q[1] - q[0]) / 2), float(q[-1] + (q[-1] - q[-2]) / 2))
+    return min(edges), max(edges)
+
+
+def intensity_histogram(values, logarithmic=True, bins=100):
+    values = np.asarray(values, dtype=float).ravel()
+    values = values[np.isfinite(values) & (values >= 0)]
+    peak = float(values.max(initial=0.))
+    if logarithmic:
+        positive = values[values > 0]
+        low = max(float(positive.min()) if positive.size else 1e-16, max(peak, 1e-16) * 1e-16)
+        high = max(peak, low * 10)
+        edges = np.geomspace(low, high, bins + 1)
+        values = np.maximum(values, low)  # Include zeros in the leftmost bin.
+        centers = np.sqrt(edges[:-1] * edges[1:])
+    else:
+        edges = np.linspace(0., max(peak, 1e-16), bins + 1)
+        centers = (edges[:-1] + edges[1:]) / 2
+    counts, _ = np.histogram(values, edges)
+    return centers, np.diff(edges), counts, (float(edges[0]), float(edges[-1]))
+
+
 def single_color_spot_style(values, peak, size_scaling, scale="linear", floor=1e-8):
     """Display-only contrast, anchored to the unfiltered frame's peak."""
     values = np.maximum(np.asarray(values, dtype=float), 0.)
@@ -569,6 +624,33 @@ def format_intensity(value):
         mantissa, exponent = f"{value:.3e}".split("e")
         return f"{mantissa}e{int(exponent)}"
     return f"{value:.3f}"
+
+
+def intensity_ticks(low, high, logarithmic=False):
+    """Readable positions with the same value-based formatting as spot hover labels."""
+    from matplotlib.ticker import LogLocator, MaxNLocator
+    low, high = sorted((float(low), float(high)))
+    if not np.isfinite([low, high]).all():
+        return {}
+    if low == high:
+        return dict(tickmode="array", tickvals=[low], ticktext=[format_intensity(low)])
+    locator = LogLocator(numticks=7) if logarithmic and low > 0 else MaxNLocator(nbins=5)
+    ticks = locator.tick_values(low, high)
+    ticks = ticks[np.isfinite(ticks) & (ticks >= low) & (ticks <= high)]
+    if len(ticks) < 2:
+        ticks = np.linspace(low, high, 3)
+    return dict(tickmode="array", tickvals=ticks.tolist(), ticktext=[format_intensity(v) for v in ticks])
+
+
+class IntensityInput(ui.number):
+    """Format the input without rounding the stored numerical value."""
+    def _value_to_model_value(self, value):
+        return None if value is None else format_intensity(float(value))
+
+    def sanitize(self):
+        super().sanitize()
+        self._props[self.VALUE_PROP] = self._value_to_model_value(self.value)
+        self.update()
 
 
 def direct_beam_reference(arrays, frame, detector=False):
@@ -699,6 +781,141 @@ def specimen_periodic_axes(meta):
     return (True, True, False)
 
 
+def specimen_repeat_preview(meta):
+    """Use the prepared repeat, not the unrotated source crystal."""
+    if meta.get("preview_repeat") is not None:
+        return meta["preview_repeat"]
+    preview = meta["preview"]
+    if meta["method"] == "bloch":
+        return preview
+    # Older projects only stored the slab; recover its first complete repeat.
+    details = meta.get("preview_preflight", meta.get("preflight", {}))
+    cell = details.get("orthogonal_cell_nm")
+    if cell is None:
+        return None
+    points = np.asarray(preview["positions_nm"], dtype=float).reshape(-1, 3)
+    cell = np.asarray(cell)
+    if np.linalg.norm(preview["cell_nm"][2]) + 1e-8 < np.linalg.norm(cell[2]):
+        return None
+    frac = points @ np.linalg.inv(cell)
+    selected = np.flatnonzero(((frac >= -1e-8) & (frac < 1 - 1e-8)).all(axis=1))
+    result = dict(preview, positions_nm=points[selected].tolist(), cell_nm=cell.tolist(), atom_count=len(selected))
+    for key in ("symbols", "colors", "source_indices"):
+        if key in preview:
+            result[key] = [preview[key][i] for i in selected]
+    return result
+
+
+def static_specimen_png(meta, colors, repeat_colors, *, background="#000000", transparent=False,
+                        hide_axes=False, size=1200):
+    """Bounded-resolution projection: every site contributes, no 3D browser payload.
+
+    Depth is reduced per output pixel in chunks; coincident projected atoms do
+    not need separate drawing primitives. The numerical specimen is untouched.
+    """
+    from PIL import Image, ImageColor, ImageDraw, ImageFont
+    from matplotlib.font_manager import findfont
+    size = max(600, min(int(size), MAX_SPECIMEN_EXPORT_EDGE))
+    height = round(size * .84)
+    bg = ImageColor.getrgb(background)
+    canvas = Image.new("RGBA", (size, height), (*bg, 0 if transparent else 255))
+    text_color = "#111111" if sum(bg) > 400 else "#F3F4F6"
+    font = ImageFont.truetype(findfont("DejaVu Sans"), max(12, size // 80))
+    preview, repeat = meta["preview"], specimen_repeat_preview(meta)
+    panels = ((preview, colors, (0, 1), "Beam view: full specimen", specimen_periodic_axes(meta)),
+              (preview, colors, (1, 2), "Side view: full specimen", specimen_periodic_axes(meta)),
+              (repeat, repeat_colors, (0, 1), "Beam view: one repeating cell", (True, True, True)),
+              (repeat, repeat_colors, (1, 2), "Side view: one repeating cell", (True, True, True)))
+    for number, (model, palette, axes, title, periodic) in enumerate(panels):
+        w, h = size // 2, height // 2
+        tile = Image.new("RGBA", (w, h), (*bg, 0 if transparent else 255))
+        draw = ImageDraw.Draw(tile)
+        draw.text((12, 10), title, font=font, fill=text_color)
+        if model is None:
+            draw.text((12, 45), "Repeat cell unavailable; Prepare again.", font=font, fill=text_color)
+            canvas.paste(tile, (number % 2 * w, number // 2 * h))
+            continue
+        cell = np.asarray(model["cell_nm"], dtype=float)
+        vertices = np.asarray(list(product((0, 1), repeat=3))) @ cell
+        xy = vertices[:, axes]
+        low, high = xy.min(0), xy.max(0)
+        scale = min((w - 40) / (high[0] - low[0] + .09), (h - 100) / (high[1] - low[1] + .09))
+        offset = np.array([w / 2, (h - 15) / 2]) - (low + high) / 2 * [scale, -scale]
+        projected = xy * [scale, -scale] + offset
+        bits = list(product((0, 1), repeat=3))
+        for i, a in enumerate(bits):
+            for j, b in enumerate(bits):
+                if j > i and sum(x != y for x, y in zip(a, b)) == 1:
+                    draw.line([tuple(projected[i]), tuple(projected[j])], fill="#91A4B3", width=max(1, size // 1200))
+        rgba = np.array(tile)
+        depth = np.full(w * h, -np.inf)
+        style = np.zeros(w * h, dtype=int)
+        positions = model["positions_nm"]
+        inverse = np.linalg.pinv(cell)
+        depth_axis = ({0, 1, 2} - set(axes)).pop()
+        style_ids, styles = palette
+        rgb = np.asarray([ImageColor.getrgb(color) for color, _ in styles], dtype=np.uint8).reshape(-1, 3)
+
+        def project(points, ids):
+            pixels = np.rint(points[:, axes] * [scale, -scale] + offset).astype(int)
+            valid = (pixels[:, 0] >= 0) & (pixels[:, 0] < w) & (pixels[:, 1] >= 0) & (pixels[:, 1] < h)
+            indices = pixels[valid, 1] * w + pixels[valid, 0]
+            z = points[valid, depth_axis]
+            order = np.argsort(z, kind="stable")[::-1]
+            unique, first = np.unique(indices[order], return_index=True)
+            chosen = order[first]
+            front = z[chosen] >= depth[unique]
+            chosen, unique = chosen[front], unique[front]
+            depth[unique] = z[chosen]
+            style[unique] = ids[valid][chosen]
+
+        for start in range(0, len(positions), 65536):
+            points = np.asarray(positions[start:start + 65536], dtype=float)
+            ids = style_ids[start:start + 65536]
+            project(points, ids)
+            frac = points @ inverse
+            for shift in product(*[(0, 1) if p else (0,) for p in periodic]):
+                if not any(shift):
+                    continue
+                mask = np.all(np.isclose(frac[:, np.array(shift, bool)], 0, atol=1e-8, rtol=0), axis=1)
+                if mask.any():
+                    project(points[mask] + np.asarray(shift) @ cell, ids[mask])
+        centers = np.flatnonzero(np.isfinite(depth))
+        cy, cx = np.divmod(centers, w)
+        surface = np.full((h, w), -np.inf)
+        radius = max(.75, min(.035 * scale, size / 60))
+        for dy in range(-ceil(radius), ceil(radius) + 1):
+            for dx in range(-ceil(radius), ceil(radius) + 1):
+                if dx * dx + dy * dy > radius * radius:
+                    continue
+                x, y = cx + dx, cy + dy
+                valid = (x >= 0) & (x < w) & (y >= 0) & (y < h)
+                source = centers[valid]
+                x, y = x[valid], y[valid]
+                z = depth[source] + np.sqrt(radius * radius - dx * dx - dy * dy) / scale
+                front = z >= surface[y, x]
+                x, y, source = x[front], y[front], source[front]
+                surface[y, x] = z[front]
+                rgba[y, x, :3] = rgb[style[source]]
+                angle = (np.arctan2(-dy, dx) / (2 * np.pi)) % 1
+                for index, (_, sectors) in enumerate(styles):
+                    if len(sectors) > 1:
+                        color = next((color for end, color in sectors if angle <= end), sectors[-1][1])
+                        mask = style[source] == index
+                        rgba[y[mask], x[mask], :3] = ImageColor.getrgb(color)
+                rgba[y, x, 3] = 255
+        tile = Image.fromarray(rgba)
+        if not hide_axes:
+            draw = ImageDraw.Draw(tile)
+            names = "XYZ"
+            draw.text((12, h - 26), f"{names[axes[0]]}: {high[0]-low[0]:.4g} nm    {names[axes[1]]}: {high[1]-low[1]:.4g} nm",
+                      font=font, fill=text_color)
+        canvas.paste(tile, (number % 2 * w, number // 2 * h))
+    output = io.BytesIO()
+    canvas.save(output, format="PNG")
+    return output.getvalue()
+
+
 class DynamicalWorkspace:
     def __init__(self, simulator, make_source, preview_colors=None, sector_colors=None, sector_script=""):
         self.simulator = simulator
@@ -718,12 +935,20 @@ class DynamicalWorkspace:
         self.specimen_frame_lock = asyncio.Lock()
         self.diagnostics = ""
         self.refreshing = False
+        self.updating_contrast = False
+        self.contrast_bounds = None  # Incident-beam units, independent of normalization.
+        self.contrast_kind = None
+        self.presented_contrast_values = None
         self.sections = {}
         self.section_values = {}
         self.specimen_views = {}
         self.specimen_fit_points = None
         self.preview_dialog = None
         self.preview_meta = None
+        self.specimen_preview_mode = None
+        self.approved_preview_atoms = 0
+        self.static_preview_data = None
+        self.static_preview_request = 0
         self.view_lock = asyncio.Lock()
         self.exporting = False
         self.export_cancelled = False
@@ -747,6 +972,8 @@ class DynamicalWorkspace:
         .saed-results { min-width:0; width:100%; }
         .saed-results .q-tab-panels { background:transparent; width:100%; }
         .saed-results .q-tab-panel { padding:12px 0; min-width:0; }
+        .saed-series-slider { width:calc(100% - 40px); margin-inline:20px; }
+        .saed-frame-summary { max-width:100%; overflow-wrap:anywhere; }
         .saed-plot { width:100%; height:clamp(360px,64dvh,820px); }
         .saed-scene { width:100%; height:clamp(360px,64dvh,820px); border-radius:4px; }
         .saed-status { white-space:pre-wrap; overflow-wrap:anywhere; }
@@ -825,13 +1052,16 @@ class DynamicalWorkspace:
                                     button.disable()
                                     self.view_buttons.append(button)
                             self.specimen_info = ui.label(self.values["source"]["name"]).classes("text-sm mb-2")
-                            self.show_preview_button = ui.button("Show specimen", icon="view_in_ar",
-                                on_click=lambda: self.render_specimen(self.preview_meta) if self.preview_meta else None).props("outline dense")
+                            self.show_preview_button = ui.button("Choose preview", icon="view_in_ar",
+                                on_click=lambda: self.render_specimen(self.preview_meta, choose_preview=True) if self.preview_meta else None).props("outline dense")
                             self.show_preview_button.set_visibility(False)
                             self.scene = SpecimenScene(grid=False, background_color=self.specimen_background(), camera=ui.scene.orthographic_camera(size=7),
                                                   fps=20).classes("saed-scene")
+                            self.scene.set_visibility(False)
+                            self.static_specimen = ui.image().props('fit=contain no-spinner').classes("w-full")
+                            self.static_specimen.set_visibility(False)
                             self.specimen_slider = ui.slider(min=0, max=1, step=1, value=0,
-                                on_change=self.change_specimen_frame).props('aria-label="Specimen frame"').classes("w-full")
+                                on_change=self.change_specimen_frame).props('aria-label="Specimen frame"').classes("saed-series-slider")
                             self.specimen_slider.set_visibility(False)
                             self.specimen_frame_label = ui.label("").classes("text-sm")
                             with ui.expansion("Prepared cell", icon="straighten").classes("w-full") as self.cell_details:
@@ -846,8 +1076,13 @@ class DynamicalWorkspace:
                                 self.color_scale = ui.select(DIFFRACTION_COLOR_SCALES, value="default", label="Color scale",
                                     on_change=lambda _: self.render_result()).props("dense outlined").classes("w-40")
                                 self.reverse_scale = ui.checkbox("Reverse colors", on_change=lambda _: self.render_result())
+                                self.blur = ui.checkbox("Gaussian blur", on_change=lambda _: self.render_result()).tooltip(
+                                    "Detector display only. Smooths linear intensities before contrast; original hover values and numerical exports are unchanged.")
+                                self.blur_sigma = ui.number("Blur sigma", value=1., min=.05, max=10, step=.05,
+                                    on_change=lambda _: self.render_result()).props("dense outlined suffix=px").classes("w-28").tooltip(
+                                    "Standard deviation in native detector pixels along each axis. No new diffraction information is calculated.")
                             with ui.row().classes("w-full items-center gap-3"):
-                                self.floor = ui.number("Display floor", value=1e-8, min=1e-16, max=1.,
+                                self.floor = IntensityInput("Display floor", value=1e-8, min=1e-16, max=1.,
                                                        on_change=lambda _: self.render_result()).props("dense outlined step=any").classes("w-36")
                                 self.central = ui.checkbox("Direct beam", value=True, on_change=lambda _: self.render_result())
                                 self.normalize_direct = ui.checkbox("Normalize direct beam to 1", on_change=lambda _: self.render_result()).tooltip(
@@ -866,19 +1101,38 @@ class DynamicalWorkspace:
                                     self.spot_size_scaling.tooltip("Zero gives equal spot diameters; one gives full intensity-dependent size variation. Brightness, the display floor, and calculated intensities are unchanged.")
                             self.single_color_controls.set_visibility(False)
                             self.pattern = ui.plotly(self.plot_data(self.empty_figure())).classes("saed-plot")
-                            self.frame_slider = ui.slider(min=0, max=1, step=1, value=0, on_change=self.change_frame).props('aria-label="Diffraction frame"').classes("w-full")
+                            self.histogram = ui.plotly(self.plot_data(self.empty_figure())).classes("w-full").style("height:230px")
+                            self.histogram.on("plotly_relayout", self.drag_contrast_limit)
+                            self.histogram.on("plotly_doubleclick", self.reset_contrast)
+                            with ui.row().classes("w-full items-center gap-3"):
+                                self.auto_contrast = ui.checkbox("Auto contrast", value=True, on_change=self.toggle_auto_contrast)
+                                self.contrast_min = IntensityInput("Minimum intensity", value=0., min=0).props("outlined dense step=any").classes("w-40")
+                                self.contrast_max = IntensityInput("Maximum intensity", value=1., min=0).props("outlined dense step=any").classes("w-40")
+                                for widget in (self.contrast_min, self.contrast_max):
+                                    widget.on("blur", self.set_contrast_numbers)
+                                    widget.on("keydown.enter", self.set_contrast_numbers)
+                                    widget.tooltip("Color limits only, in the current normalization units. Hover, curves and numerical exports retain the original intensities.")
+                                self.hist_log_x = ui.checkbox("Log intensity axis", value=True, on_change=lambda _: self.render_result())
+                                self.hist_log_y = ui.checkbox("Log counts", value=True, on_change=lambda _: self.render_result())
+                                ui.button(icon="restart_alt", on_click=self.reset_contrast).props("flat round").tooltip("Reset contrast limits and histogram zoom")
+                            self.contrast_note = ui.label("").classes("text-sm text-warning")
+                            self.frame_slider = ui.slider(min=0, max=1, step=1, value=0, on_change=self.change_frame).props('aria-label="Diffraction frame"').classes("saed-series-slider")
                             self.frame_slider.set_visibility(False)
-                            self.frame_label = ui.label("").classes("text-sm")
+                            self.frame_label = ui.label("").classes("text-sm saed-frame-summary")
                         with ui.tab_panel("potential"):
                             self.potential_label = ui.label("No potential projection").classes("text-sm")
                             self.potential = ui.plotly(self.plot_data(self.empty_figure())).classes("saed-plot")
                         with ui.tab_panel("curves"):
                             self.reflections = ui.select({}, value=[], multiple=True, label="Reflections", on_change=lambda _: self.render_curves()).props("outlined dense use-chips").classes("w-full")
                             self.curves = ui.plotly(self.plot_data(self.empty_figure())).classes("saed-plot")
+                            self.curves.on("plotly_relayout", self.update_curve_ticks)
                         with ui.tab_panel("reflections"):
                             self.table = ui.table(columns=[{"name": k, "label": label, "field": k, "sortable": True} for k, label in
                                 (("hkl", "h k l"), ("intensity", "Intensity / incident beam"), ("qx", "qx (1/nm)"), ("qy", "qy (1/nm)"), ("qz", "qz (1/nm)"))],
                                 rows=[], row_key="hkl", pagination=20).classes("w-full")
+                            self.table.add_slot("body-cell-intensity", '''
+                                <q-td :props="props">{{ props.row.intensity_text }}</q-td>
+                            ''')
                             self.table_note = ui.label("").classes("text-sm")
                     with ui.expansion("Job log", icon="terminal").classes("w-full") as self.job_log:
                         self.job_message = ui.label("").classes("saed-status w-full")
@@ -932,8 +1186,17 @@ class DynamicalWorkspace:
                     else:
                         self.number("sampling_angstrom", "XY sampling", .02, 1, "\u00c5")
                         self.number("slice_angstrom", "Slice thickness", .05, 10, "\u00c5")
-                        self.number("repeat_x", "Repeat x", 1, 20, integer=True)
-                        self.number("repeat_y", "Repeat y", 1, 20, integer=True)
+                        self.number("repeat_x", "Repeat x", 1, 20, integer=True).set_enabled(not self.values["auto_square_pixels"])
+                        self.number("repeat_y", "Repeat y", 1, 20, integer=True).set_enabled(not self.values["auto_square_pixels"])
+                        ui.checkbox("Auto square-pixel search", value=self.values["auto_square_pixels"],
+                            on_change=lambda e: self.set_value("auto_square_pixels", e.value, rebuild=True)).classes("saed-full").tooltip(
+                                "Search lateral repeats for nearly equal reciprocal pixel spacing and a native detector grid near the target. "
+                                "Does not strain the cell, change XY sampling or interpolate pixels. Prepare reports actual repeats, resolution and resource limits.")
+                        if self.values["auto_square_pixels"]:
+                            self.select("detector_grid_target", "Target Kx/Ky grid",
+                                {n: f"{n} x {n}" for n in backend.DETECTOR_GRID_TARGETS}, full=True).tooltip(
+                                    "Approximate native reciprocal-space samples inside Detector semi-angle. "
+                                    "abTEM uses odd dimensions to keep the direct beam centered. Larger targets may be limited by RAM, atoms or the real-space grid.")
                         self.number("max_angle_mrad", "Detector semi-angle", 1, 250, "mrad", tip="Angular range from the direct beam to the detector edge along x/y. Increase it to record higher-angle spots; sufficiently fine XY sampling is also required. This is not the illumination convergence angle.")
                         self.select("projection", "Projection", {"finite": "Finite", "infinite": "Infinite"})
                         self.number("max_repetitions", "Cell search limit", 1, backend.MAX_CELL_SEARCH, integer=True,
@@ -959,6 +1222,10 @@ class DynamicalWorkspace:
                     self.number("memory_mb", "Memory budget", 128, backend.MAX_MEMORY_MB, "MB", integer=True,
                                 tip="Preflight allowance, up to 10240 MB; not a reservation or a hard operating-system RAM limit. Keep below available RAM. Raising it alone does not accelerate a calculation.")
                     self.number("max_beams", "Bloch beam limit", 10, 6000, integer=True)
+                    if self.values["method"] == "multislice":
+                        self.number("max_grid_points", "FFT grid edge limit", 32, backend.MAX_MULTISLICE_GRID, integer=True,
+                            tip="Maximum real-space grid points per axis; default 4096. A 4096-pixel reciprocal detector generally needs a larger FFT grid. "
+                                "Increasing this cap does not change sampling or reserve RAM. Memory and atom limits still apply.")
                     self.select("precision", "Precision", {"float64": "64 bit", "float32": "32 bit"})
 
     def section(self, name, icon, default=False):
@@ -1076,7 +1343,7 @@ class DynamicalWorkspace:
             return
         self.export_format.set_options(self.export_format_options if self.result else {"png": "Images (PNG)"},
                                        value=self.export_format.value if self.result else "png")
-        available = {"specimen": self.specimen_fit_points is not None, "diffraction": self.result is not None,
+        available = {"specimen": self.specimen_fit_points is not None or self.static_preview_data is not None, "diffraction": self.result is not None,
                      "potential": self.result is not None and "potential" in self.result[1]}
         for kind, enabled in available.items():
             control = getattr(self, f"export_{kind}")
@@ -1125,42 +1392,124 @@ class DynamicalWorkspace:
             self.export_dialog.close()
 
     def help_dialog(self):
-        with ui.dialog() as dialog, ui.card().classes("w-[700px] max-w-full"):
-            ui.label("Dynamical SAED").classes("text-lg font-semibold")
-            ui.markdown("""**Bloch waves** couples reciprocal-lattice beams in a periodic crystal. Average site occupancies and Debye-Waller damping describe the coherent average potential; they do not include diffuse scattering.
+        with ui.dialog() as dialog, ui.card().classes("intro-card"):
+            with ui.row().classes("items-center justify-between full-width no-wrap"):
+                ui.label("Simulation methods and units").classes("text-h6 flex-1 min-w-0")
+                ui.button(icon="close", on_click=dialog.close).props("flat round dense").classes("shrink-0").tooltip("Close")
+            ui.markdown("""
+### What this workspace does
+Calculate dynamical electron diffraction using abTEM. Both methods include repeated scattering between beams, unlike a kinematic calculation.
 
-**Multislice** propagates a plane wave through a finite-thickness, laterally periodic slab. Frozen phonons and sampled chemical configurations are averaged as **intensities**, not amplitudes. Cell orthogonalization never silently applies an appreciable affine adjustment.
+### Basic workflow
+1. Choose or load a crystal, select the simulation method, and set its zone axis, voltage and thickness.
+2. Set the experiment, calculation and thermal/disorder parameters. Use **Prepare** to inspect the specimen, cell adjustment and resource estimates before running.
+3. Choose a static 2D or interactive 3D specimen preview, or skip the preview. Click **Run** to calculate diffraction.
+4. Inspect the diffraction pattern, histogram, reflections and intensity curves. Series sliders select individual frames where available.
+5. Use **Export result** for images or numerical data. Save the experiment with results, or enable automatic saving, to retain a completed calculation.
 
-**Occupancies are handled automatically.** For multislice, CrysDiS independently samples elements or vacancies at mixed/partially occupied sites before abTEM calculates each pattern. Configurations sets the number of whole-specimen snapshots whose intensities are averaged. Thermal displacements use abTEM's built-in FrozenPhonons and the same configuration count, not an extra nested ensemble. Fully occupied ordered structures with thermal displacements off run once. Increase Configurations to check convergence; a fixed seed reproduces the same ensemble. Bloch waves uses the occupancy-weighted periodic potential, without chemical sampling.
+### Simulation methods
+- **Multislice:** propagates a plane wave through a finite-thickness, laterally periodic slab. Frozen phonons and sampled chemical configurations are averaged as **intensities**, not amplitudes. Cell orthogonalization never silently applies an appreciable affine adjustment.
+- **Bloch waves:** couples reciprocal-lattice beams in a periodic crystal. Average site occupancies and Debye-Waller damping describe the coherent average potential; they do not include diffuse scattering.
 
-**Specimen colors and counts.** Colored sectors show each site's composition; gray sectors denote vacancies. They are a display convention, not fractional atoms in a sampled specimen. Site counts exclude display-only periodic boundary copies. Occupancy-weighted element counts give expected composition; sampled element/vacancy counts fluctuate. The simulation uses unique periodic sites in x/y and a finite thickness cut in z, never the extra balls used to close the preview's boundary faces.
+### Thermal displacements and site occupancies
+- **Automatic occupancies:** multislice independently samples elements or vacancies at mixed/partially occupied sites before abTEM calculates each pattern. Fully occupied ordered structures with thermal displacements off run once. Bloch waves uses the occupancy-weighted periodic potential, without chemical sampling.
+- **Configurations:** the number of whole-specimen snapshots whose intensities are averaged. Thermal displacements use abTEM's built-in FrozenPhonons and the same configuration count, not an extra nested ensemble. Increase this count to check convergence.
+- **RMS displacement:** a per-Cartesian-direction displacement in angstroms, not a temperature. Element RMS overrides assign different values to different elements. Imported CIF displacement parameters are not applied automatically.
+- **Random seed:** a fixed seed reproduces the same ensemble for the same structure and settings.
 
-Specimen boundary copies are display-only and never enter the scattering calculation. Bloch unit cells are closed on all faces; multislice slabs are closed transversely, and along z only for an integer number of repeat cells. View shortcuts and Cartesian rotation buttons change only the preview camera, not the simulated specimen orientation or diffraction results.
+### Specimen colors and atom counts
+- Colored sectors show each site's composition; gray sectors denote vacancies. These are display conventions, not fractional atoms in a sampled specimen.
+- Site counts exclude display-only periodic boundary copies. Occupancy-weighted element counts give expected composition; sampled element/vacancy counts fluctuate.
+- Multislice uses unique periodic sites in x/y and a finite thickness cut in z, never the extra balls used to close the preview's boundary faces. Bloch unit cells are closed visually on all faces; multislice slabs are closed transversely, and along z only for an integer number of repeat cells.
 
-**Specimen series.** After a rotation or thickness calculation, the Specimen slider and Diffraction slider select the same frame. Rotation views show the actual oriented Bloch reference cell or the prepared multislice slab, including that angle's affine adjustment in Prepared cell. Multislice thickness views show the slab up to the actual exit depth; zero thickness contains no atoms. Bloch thickness changes the propagation distance, not the displayed periodic reference cell. Camera direction is retained while fitting each selected geometry. Saved projects retain compact repeat-cell geometries so inspection needs no new orthogonalization or diffraction calculation; older projects with only one preview need to be run again for this feature. Prepare alone still inspects only the initial orientation.
+### Specimen previews
+- Choose **Static 2D**, **Interactive 3D**, or **Skip preview** before atoms are sent to the browser. This choice is retained between Prepare, Run and series frames until a new project is opened or **Choose preview** changes it.
+- The four static projections show full-specimen beam/side views and prepared-repeat beam/side views. They preserve visible projected columns and display-only boundary copies without changing simulation atoms. Static PNG and series exports retain this four-view layout.
+- Static previews reduce browser/GPU and scene-building memory, not calculation or stored numerical-data memory. Very large calculations can still exceed RAM. A larger 3D specimen above one million sites asks for approval again if it exceeds the previously approved size.
+- View shortcuts and Cartesian rotation buttons change only the preview camera, not the simulated specimen orientation or diffraction results. Older results lacking a complete repeat cell need Prepare again for the four static views.
 
-Bloch precession provides an azimuth slider for its sampled effective crystal orientations; the diffraction remains the one precession-averaged pattern. Multislice precession tilts the illumination while leaving the specimen fixed, so no specimen geometry slider is needed. Thermal/chemical configurations change atomic arrangements, not the cell; the specimen preview still represents prepared sites and occupancy sectors, not individual random snapshots. The Potential tab retains the first orientation's full-slab static projection.
+### Experiments and series
+- **Rotation series:** Specimen and Diffraction sliders select the same frame. The specimen shows the oriented Bloch reference cell or prepared multislice slab, including that angle's affine adjustment in **Prepared cell**.
+- **Thickness series:** multislice views show the slab up to the actual exit depth; zero thickness contains no atoms. Bloch thickness changes propagation distance, not the displayed periodic reference cell.
+- **Precession average:** Bloch provides an azimuth slider for sampled effective crystal orientations; diffraction remains the one averaged pattern. Multislice tilts illumination while leaving the specimen fixed, so it needs no specimen geometry slider.
+- **Thermal/chemical snapshots:** these change atomic arrangements, not the cell. The preview represents prepared sites and occupancy sectors, not individual random snapshots.
+- **Potential:** retains the first orientation's full-slab static projection, not a series of every configuration.
 
-Previews with more than 1,000,000 atoms/sites, including boundary copies, require confirmation before rendering. **Skip preview** retains the calculation and diffraction results; **Show specimen** lets you reconsider. This avoids sending the large scene to the browser without permission, but preparing the specimen and retaining its numerical data still require memory.
+Camera direction is retained while fitting each selected geometry. Saved projects retain compact repeat-cell geometries, so inspection needs no new simulation; older projects with only one preview need to be run again. Prepare alone inspects only the initial orientation.
 
-**Allow cell adjustment** permits an additional affine strain/rotation within the selected tolerance, not the formation of an exact orthogonal supercell. For example, a hexagonal lattice can have a rectangular supercell without strain even with this option off. **Prepared cell** reports the original cell, beam-oriented reference, orthogonal repeat cell, final slab and affine matrix. The reported adjustment is the largest absolute component of A minus the identity, expressed as a percentage, not a principal-strain measurement.
+### Cell preparation and adjustment
+- **Allow cell adjustment:** permits additional affine strain/rotation within the tolerance. It does not control the formation of an exact orthogonal supercell: a hexagonal lattice can have a rectangular supercell without strain even with this option off.
+- **Cell search limit:** accepts 1 to 100 (default 6). Larger searches can consume substantial memory or create very large supercells.
+- **Affine tolerance:** accepts 0 to 100% (default 0.5%). It is ignored while Allow cell adjustment is unchecked. Large adjustments can change the specimen's physics.
+- **Prepared cell:** reports the original cell, beam-oriented reference, orthogonal repeat cell, final slab and affine matrix. The adjustment is the largest absolute component of A minus the identity, as a percentage, not a principal-strain measurement.
 
-**Cell search limit** accepts 1 to 100, and **Affine tolerance** accepts 0 to 100%. These are CrysDiS limits; defaults remain 6 and 0.5%. Larger searches can consume substantial memory or create very large supercells. Large affine adjustments can change the specimen's physics; inspect Prepared cell before interpreting diffraction. Affine tolerance is ignored while Allow cell adjustment is unchecked.
+The log displays affine deviations below 1e-12 from the identity as zero (below 1e-10% adjustment). This suppresses round-off only in the log; saved matrices and simulation inputs retain full precision. With adjustment off, a separate numerical tolerance remains 0.0001%, plus a 1e-7 percentage-point comparison margin. Exceeding the allowed tolerance stops that job and retains the previous result; it never automatically switches methods or permits strain.
 
-The log displays affine deviations below 1e-12 from the identity as zero (below 1e-10% adjustment). This only suppresses floating-point round-off in the log; saved matrices and simulation inputs retain their full precision. The separate preparation safety tolerance with cell adjustment off remains 0.0001%, plus a 1e-7 percentage-point comparison margin. Exceeding the allowed tolerance stops that job with an error, retains the previous completed result, and does not automatically switch methods or permit strain.
+### Units
+- **nm:** specimen lengths and thickness.
+- **Angstroms:** XY sampling, slice thickness and RMS displacements; 1 angstrom = 0.1 nm.
+- **1/nm:** reciprocal cutoffs and pixel spacing, without a 2-pi factor.
+- **kV, degrees and mrad:** accelerating voltage, specimen rotations and detector/precession semi-angles, respectively.
 
-Lengths in the specimen and thickness controls are **nm**; sampling, slices and RMS displacements are **angstroms**. Reciprocal cutoffs are **1/nm**, without a 2-pi factor. RMS is a per-Cartesian-direction displacement, not temperature. Imported CIF displacement parameters are not applied automatically.
+### Intensities and diffraction displays
+- **Incident beam:** default hover values are calculated intensities relative to the incoming beam.
+- **Normalize direct beam to 1:** displays **I / direct beam** for each frame, before contrast. Pixels use the central pixel; spot views use the integrated (000) reflection. The reference includes the direct beam even when hidden. Other reflections can exceed 1. If the reference is missing or zero, incident-beam-relative values are retained with a warning.
+- **Display only:** contrast, direct-beam visibility, normalization and display floor affect visualization and PNGs. Tables, curves, CSV, NPZ and saved raw results retain incident-beam-relative intensities.
+- **Detector pixels:** preserve diffuse scattering. Indexed spots integrate those pixels. Indices overlay indexed Bragg positions above the display floor; diffuse pixels have no unique Miller indices, and coincident projected reflections share a label.
+- **Color scale / Reverse colors:** apply to pixels, indexed spots and PNGs. Default uses Magma for pixels and Viridis for indexed spots; single-color spots use their own color control.
+- **Hover precision:** three decimal places, with scientific notation below 0.01. Saved numerical data retain full precision.
 
-Contrast, direct-beam visibility and the display floor only affect visualization. By default, hover values show calculated intensities relative to the incident beam. **Normalize direct beam to 1** instead displays I/I000 for each frame, before contrast: detector pixels use the central pixel, while spot views use the integrated (000) reflection. The reference includes the direct beam even when hidden. Other reflections can exceed 1. If the reference is missing or zero, the view keeps incident-beam-relative intensities and shows a warning. The display floor and PNG follow the selected normalization; tables, curves, CSV, NPZ and saved raw results remain incident-beam-relative. Multislice pixel data preserve diffuse scattering; indexed spots are an integration of those pixels.
+### Histogram contrast and Gaussian blur
+- **Minimum / maximum intensity:** set the color range, not a physical detector full-well capacity. Values outside it receive the endpoint colors. Limits use the selected normalization in linear units, even with logarithmic contrast.
+- **Histogram zoom:** drag horizontally to zoom and set both limits, or enter limits directly. Double-click or Reset restores automatic contrast and the full histogram.
+- **Histogram counts:** original pixels (or integrated reflections in spot views) before blur and clipping, including the direct beam even when hidden. A log intensity axis collects exact zeros and extremely small values in the first bin. Switching between pixels and integrated spots resets limits because their intensity units differ.
+- **Gaussian blur:** optional detector-pixel filtering of linear intensities before contrast, with sigma in native pixels along each axis and reflecting boundaries. PNGs use the same filter and limits; hover, curves, tables, CSV and NPZ retain original intensities. Blur adds no physical resolution and does not model dose, gain, noise or saturation.
 
-**Color scale** and **Reverse colors** apply to detector pixels, indexed spots and their PNG exports. **Default** retains Magma for pixels and Viridis for indexed spots. Single-color spots instead uses its own spot-color control.
+### Electron wavelength
+The accelerating voltage determines the relativistic electron wavelength:
 
-**Indices** in detector-pixel view overlays indexed Bragg positions above the display floor; diffuse pixels do not have unique Miller indices. Coincident projected reflections share a label. Hover intensities use three decimal places, with scientific notation below 0.01; saved numerical data retain full precision.
+`lambda = h / sqrt(2 m_e e V (1 + e V / (2 m_e c^2)))`
 
-Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/cell size/configuration count for multislice. Memory estimates are safeguards, not guaranteed peak-RAM limits. A saved project includes the structure, calculation settings, software versions and optional raw results; the Python recipe requires the CrysDiS abTEM backend.
-""")
+Here V is voltage in volts (kV times 1000), h is Planck's constant, `m_e` is electron rest mass, e is elementary charge, and c is the speed of light. Using SI constants gives lambda in meters; multiply by 10^10 for angstroms. CrysDiS uses the same constants and relationship as abTEM.
+
+### Multislice sampling and angular limits
+Let delta be the requested XY sampling in angstroms:
+
+- **Kmax**, the circular antialias cutoff: `Kmax = 1 / (3 delta)` in 1/angstrom, or `10 / (3 delta)` in 1/nm. This is not the detector pixel count or the Bloch beam cutoff.
+- **Circular angular radius:** `alpha_circle = 1000 lambda / (3 delta)` in mrad, using lambda and delta in angstroms. This uses abTEM's small-angle relation, alpha = lambda K.
+- **Conservative square semi-angle:** `alpha_square = alpha_circle / sqrt(2)`. A square's corner lies sqrt(2) farther from the center than the midpoint of its edge. This extra CrysDiS check keeps the whole square inside the antialias circle, not just its axes. It is based on requested sampling, before FFT-grid rounding.
+
+**Example:** at 200 kV, lambda = 0.02507934 angstrom. With delta = 0.1 angstrom, Kmax = 3.333333 1/angstrom = 33.333333 1/nm, `alpha_circle = 83.598 mrad`, and `alpha_square = 59.113 mrad`. A 60 mrad square reaches 84.853 mrad at its corners, outside the circle. Choose a smaller detector semi-angle or finer XY sampling. Bloch waves has no XY-sampling antialias cutoff.
+
+### Reciprocal pixel size and detector dimensions
+- **Pixel spacing:** for prepared specimen widths Lx and Ly in nm, `dKx = 1 / Lx` and `dKy = 1 / Ly`, in 1/nm. For example, Lx = 5 nm and Ly = 10 nm give dKx = 0.200 and dKy = 0.100 1/nm.
+- **Larger specimens:** give finer reciprocal pixels. Finer XY sampling instead extends the maximum usable scattering angle.
+- **Detector grid Kx x Ky:** the number of pixels along each axis of the image at the **selected detector semi-angle**, not at the maximum allowed angle. It is distinct from the real-space FFT simulation grid and the number of reflections. Native means calculated pixels without image upscaling.
+- **Total pixels:** multiply the two detector dimensions. A 121 x 121 detector image has **14,641 pixels**, including its corners and dark pixels, not just Bragg spots or pixels inside a circular aperture.
+- **qx / qy ranges:** the detector image's outer pixel edges, including half a pixel beyond the first and last saved pixel centers. For a centered odd grid with N pixels and spacing dK, the outer edges are at +/- N dK / 2, while the outermost pixel centers are at +/- (N - 1) dK / 2. N dK is the full width, not the positive q maximum. These ranges describe the stored detector image, not a later mouse zoom or the blank plot margins.
+- **Changing the semi-angle:** with specimen widths and voltage fixed, halving it roughly halves each detector dimension and quarters the total pixel count, subject to grid rounding. Pixel spacing stays unchanged. With auto search enabled, repeats may instead grow to maintain the target dimensions.
+
+The diffraction summary reports the actual saved image dimensions, total pixels and pixel spacing (three decimal places), plus wavelength and multislice cutoffs. Values use the completed calculation's settings, not subsequently edited sidebar values; raw arrays retain full precision.
+
+### Auto square-pixel search
+- **Repeat X / Repeat Y:** integer lateral copies of the prepared orthogonal repeat cell. For example, repeats [14, 10] mean Repeat X = 14 and Repeat Y = 10, not detector dimensions.
+- **Target Kx/Ky grid:** approximate detector dimensions at the selected semi-angle (128, 256, 512, 1024, 2048 or 4096 per axis; default 128 x 128). Similar specimen widths give similar reciprocal pixel spacing.
+- **Pixel aspect ratio:** the larger reciprocal step divided by the smaller; 1 means square pixels. The search balances this ratio against proximity to the target dimensions.
+- **Approximate targets:** integer-cell tiling and resource limits may prevent a close match. A target is considered reached when both dimensions are within 5%. Odd grid dimensions keep the direct beam centered, so a 128 x 128 target may yield 129 x 129. A shortfall does not necessarily mean memory ran out.
+- **Limits:** FFT grid edge, memory budget, atom cap, up to 4096 repeats per axis, and the conservative square semi-angle. Large targets can require far more atoms and RAM. The FFT grid edge limit defaults to 4096 and can be explicitly raised to 16384.
+- **Prepare report:** chosen repeats, estimated detector dimensions and total pixels at the selected semi-angle, aspect ratio and workspace. Each rotation orientation is searched separately. Manual Repeat x/y are retained for when search is disabled.
+
+Search never resamples the detector, changes XY sampling or adds strain. Coarser sampling may reduce costs but must remain converged and support the detector angle. A larger repeated specimen is not an experimental selected-area aperture.
+
+### Convergence and saving
+- **Bloch waves:** converge reciprocal and excitation cutoffs.
+- **Multislice:** converge XY sampling, slice thickness, cell size and configuration count.
+- **Memory estimates:** safeguards, not guaranteed peak-RAM limits.
+- **Saved projects:** include the structure, calculation settings, software versions and optional raw results. The Python recipe requires the CrysDiS abTEM backend.
+
+### Reference
+""").classes("intro-text")
             ui.link("abTEM documentation", "https://abtem.github.io/doc/intro.html", new_tab=True)
-            ui.button("Close", on_click=dialog.close).props("flat")
         dialog.open()
 
     async def import_cif(self, event):
@@ -1182,6 +1531,8 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
                 raise ValueError("Cancel the current job before opening a project.")
             spec, result = await asyncio.to_thread(backend.read_project, await event.file.read())
             self.values = asdict(spec)
+            self.specimen_preview_mode = None
+            self.approved_preview_atoms = 0
             self.result = result
             self.autosave_status.set_text("")
             self.frame = 0
@@ -1214,6 +1565,8 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
 
     def clear_result(self):
         self.result = None
+        self.specimen_preview_mode = None
+        self.approved_preview_atoms = 0
         self.autosave_status.set_text("")
         self.frame = 0
         self.close_preview_dialog()
@@ -1236,8 +1589,11 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
         self.export_button.disable()
         self.table.rows = []
         self.table.update()
-        for widget in (self.pattern, self.potential, self.curves):
+        for widget in (self.pattern, self.histogram, self.potential, self.curves):
             widget.update_figure(self.plot_data(self.empty_figure()))
+        self.contrast_bounds = None
+        self.auto_contrast.set_value(True)
+        self.contrast_note.set_text("")
         self.frame_slider.set_visibility(False)
         self.frame_label.set_text("")
         self.table_note.set_text("")
@@ -1406,6 +1762,7 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
 
     def dispose(self):
         self.specimen_request += 1
+        self.static_preview_request += 1
         self.close_preview_dialog()
         if self.job:
             self.job.close()
@@ -1433,6 +1790,9 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
         if self.scene._props.get("background-color") == background:
             return
         self.scene.props(f"background-color={background}")
+        if self.specimen_preview_mode == "static" and self.preview_meta is not None:
+            meta = self.preview_meta
+            ui.timer(.01, lambda: self.render_static_specimen(meta), once=True)
         # NiceGUI initializes the clear color once; update an existing renderer too.
         ui.run_javascript(f"""
             const scene = getElement({self.scene.id});
@@ -1483,7 +1843,7 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
                 }}
                 controls.saedResize();
             }}
-            for (const id of {json.dumps([self.pattern.id, self.potential.id, self.curves.id])}) {{
+            for (const id of {json.dumps([self.pattern.id, self.potential.id, self.curves.id, self.histogram.id])}) {{
                 const component = getElement(id);
                 if (!component?.Plotly || !component.$el?.isConnected) continue;
                 const el = component.$el;
@@ -1587,6 +1947,11 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
         """)
 
     def clear_specimen_view(self):
+        self.static_preview_request += 1
+        self.static_preview_data = None
+        self.static_specimen.set_source("")
+        self.static_specimen.set_visibility(False)
+        self.scene.set_visibility(False)
         self.scene.clear()
         self.specimen_views = {}
         self.specimen_fit_points = None
@@ -1600,44 +1965,123 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
             dialog.close()
             dialog.delete()
 
-    def warn_large_preview(self, meta, count, includes_boundary=False):
+    def choose_specimen_preview(self, meta, camera=None):
         self.clear_specimen_view()
+        self.specimen_preview_mode = None
         self.show_preview_button.set_visibility(True)
         self.specimen_info.set_text(f"{meta['spec']['source']['name']} | preview not displayed")
         cell = np.asarray(meta["preview"]["cell_nm"])
         self.render_cell_details(meta, meta.get("preview_preflight", meta.get("preflight", {})), cell)
-        with ui.dialog().props("persistent") as dialog, ui.card().classes("w-[520px] max-w-full"):
-            ui.label("Large specimen preview").classes("text-lg font-semibold")
-            scope = "including boundary copies" if includes_boundary else "before adding boundary copies"
-            ui.label(f"This preview contains {count:,} atoms/sites ({scope}), exceeding {LARGE_PREVIEW_ATOMS:,}. "
-                     "Displaying it can use substantial memory and make the browser slow or unresponsive. "
-                     "Skipping the preview keeps your calculation and diffraction results.")
+        count = len(meta["preview"]["positions_nm"])
+        with self.root, ui.dialog().props("persistent") as dialog, ui.card().classes("w-[560px] max-w-full"):
+            ui.label("Specimen preview").classes("text-lg font-semibold")
+            ui.label(f"{count:,} atoms/sites before display-only boundary copies. "
+                     "Interactive 3D uses browser and graphics memory; large specimens can slow or disconnect the interface. "
+                     "The static preview uses four 2D views and reduces display memory, not calculation memory.")
+            if count > LARGE_PREVIEW_ATOMS:
+                ui.label("More than one million sites: static 2D is strongly recommended.").classes("text-warning")
             with ui.row().classes("w-full justify-end"):
-                ui.button("Skip preview", on_click=self.close_preview_dialog).props("outline")
+                ui.button("Skip preview", on_click=self.skip_specimen_preview).props("outline")
                 def show():
                     if self.preview_dialog is dialog and self.preview_meta is meta:
-                        # Rendering deletes the dialog; keep subsequent UI calls in a live slot.
                         with self.root:
-                            self.render_specimen(meta, allow_large=True)
-                ui.button("Display anyway", on_click=show)
+                            self.render_specimen(meta, allow_large=True, camera=camera)
+                            self.tabs.set_value("specimen")
+                async def show_static():
+                    if self.preview_dialog is dialog and self.preview_meta is meta:
+                        with self.root:
+                            await self.render_static_specimen(meta)
+                            self.tabs.set_value("specimen")
+                ui.button("Interactive 3D", icon="view_in_ar", on_click=show).props("outline")
+                ui.button("Static 2D", icon="image", on_click=show_static)
         self.preview_dialog = dialog
         dialog.open()
 
-    def render_specimen(self, meta, *, allow_large=False, camera=None, preserve_view=False):
+    def skip_specimen_preview(self):
+        self.close_preview_dialog()
+        self.specimen_preview_mode = "skip"
+
+    async def refresh_static_preview(self, meta, request):
+        if self.preview_meta is meta and request == self.static_preview_request:
+            await self.render_static_specimen(meta)
+
+    def static_palette(self, preview, source):
+        if preview is None:
+            return np.empty(0, int), []
+        if "source_indices" in preview:
+            indices, inverse = np.unique(preview["source_indices"], return_inverse=True)
+            compact = dict(source_indices=indices.tolist(), symbols=[source["sites"][i]["symbol"] for i in indices],
+                           colors=[source["sites"][i].get("color", "#B8B8B8") for i in indices])
+            colors = self.preview_colors(compact, source) if self.preview_colors else compact["colors"]
+            sectors = self.specimen_sector_colors(compact, source)
+            return inverse, list(zip(colors, sectors))
+        colors = self.preview_colors(preview, source) if self.preview_colors else preview["colors"]
+        palette = list(dict.fromkeys(colors))
+        lookup = {color: i for i, color in enumerate(palette)}
+        return np.fromiter((lookup[color] for color in colors), dtype=int, count=len(colors)), [(color, []) for color in palette]
+
+    def static_specimen_bytes(self, meta, **options):
+        source = meta["spec"]["source"]
+        return static_specimen_png(meta, self.static_palette(meta["preview"], source),
+                                  self.static_palette(specimen_repeat_preview(meta), source), **options)
+
+    async def render_static_specimen(self, meta):
+        self.close_preview_dialog()
+        self.clear_specimen_view()
+        self.preview_meta = meta
+        self.specimen_preview_mode = "static"
+        request = self.static_preview_request
+        series_request = self.specimen_request
+        self.show_preview_button.set_visibility(True)
+        self.specimen_info.set_text("Rendering static specimen views...")
+        try:
+            data = await asyncio.to_thread(self.static_specimen_bytes, meta, background=self.specimen_background())
+            if request != self.static_preview_request or series_request != self.specimen_request or self.preview_meta is not meta:
+                return
+            self.static_preview_data = data
+            self.static_specimen.set_source("data:image/png;base64," + base64.b64encode(data).decode("ascii"))
+            self.static_specimen.set_visibility(True)
+            self.specimen_info.set_text(f"{meta['spec']['source']['name']} | {meta['preview']['atom_count']:,} atoms/sites | static projections")
+            self.render_cell_details(meta, meta.get("preview_preflight", meta.get("preflight", {})), np.asarray(meta["preview"]["cell_nm"]))
+            self.export_button.enable()
+        except Exception as exc:
+            if request == self.static_preview_request:
+                self.specimen_info.set_text(f"Static preview failed: {exc}")
+
+    def render_specimen(self, meta, *, allow_large=False, camera=None, preserve_view=False, choose_preview=False):
         self.close_preview_dialog()
         self.preview_meta = meta
         preview = meta["preview"]
         self.occupancy_note.set_text(meta.get("occupancy_summary", ""))
-        if not allow_large and len(preview["positions_nm"]) > LARGE_PREVIEW_ATOMS:
-            self.warn_large_preview(meta, len(preview["positions_nm"]))
-            return
+        if not allow_large:
+            needs_approval = (self.specimen_preview_mode == "3d" and
+                              len(preview["positions_nm"]) > max(LARGE_PREVIEW_ATOMS, self.approved_preview_atoms))
+            if choose_preview or self.specimen_preview_mode is None or needs_approval:
+                self.choose_specimen_preview(meta, camera)
+                return
+            if self.specimen_preview_mode in {"static", "skip"}:
+                self.clear_specimen_view()
+                self.show_preview_button.set_visibility(True)
+                self.render_cell_details(meta, meta.get("preview_preflight", meta.get("preflight", {})),
+                                         np.asarray(preview["cell_nm"]))
+                if self.specimen_preview_mode == "static":
+                    request = self.static_preview_request
+                    self.specimen_info.set_text("Rendering static specimen views...")
+                    ui.timer(.01, lambda: self.refresh_static_preview(meta, request), once=True)
+                else:
+                    self.specimen_info.set_text(f"{meta['spec']['source']['name']} | preview not displayed")
+                return
+        self.static_preview_request += 1
+        self.static_preview_data = None
+        self.static_specimen.set_visibility(False)
+        self.static_specimen.set_source("")
+        self.specimen_preview_mode = "3d"
+        self.approved_preview_atoms = max(self.approved_preview_atoms, len(preview["positions_nm"]))
+        self.scene.set_visibility(True)
         cell = np.asarray(preview["cell_nm"])
         vertices = np.asarray(list(product((0, 1), repeat=3))) @ cell
         points, original_indices = specimen_display_atoms(preview, specimen_periodic_axes(meta))
-        if not allow_large and len(points) > LARGE_PREVIEW_ATOMS:
-            self.warn_large_preview(meta, len(points), includes_boundary=True)
-            return
-        self.show_preview_button.set_visibility(False)
+        self.show_preview_button.set_visibility(True)
         all_points = np.concatenate([vertices, points])
         center = (all_points.max(0) + all_points.min(0)) / 2
         scale = 4 / max(float(np.ptp(all_points, axis=0).max()), 1e-6)
@@ -1663,7 +2107,12 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
                 for j, b in enumerate(bits):
                     if j > i and sum(x != y for x, y in zip(a, b)) == 1:
                         self.scene.line(((vertices[i]-center)*scale).tolist(), ((vertices[j]-center)*scale).tolist()).material("#91a4b3")
-        self.scene.apply_atom_batch()
+        # NiceGUI ignores the initial client event while the scene is hidden.
+        # Initialize the deferred scene only after the user chooses 3D.
+        if not self.scene._initialized_event.is_set():
+            self.scene._handle_init()
+        else:
+            self.scene.apply_atom_batch()
         self.specimen_fit_points = (all_points - center) * scale
         self.specimen_radius = radius
         self.specimen_views = {view: specimen_view(self.specimen_fit_points, view, radius)
@@ -1733,6 +2182,20 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
             matrix, change = displayed_affine(details["affine_matrix"], details["affine_adjustment_percent"])
             lines.append(f"Affine adjustment (max |A - I|): {change:.6g}%")
             lines.append("A =\n" + "\n".join("  " + ", ".join(f"{v:.13g}" for v in row) for row in matrix))
+        if "square_pixel_search" in details:
+            search = details["square_pixel_search"]
+            rx, ry = details["repeat_xy"]
+            nx, ny = search["detector_grid"]
+            dx, dy = search["reciprocal_step_inv_nm"]
+            lines.append(f"Auto square-pixel search: Repeat X = {rx}, Repeat Y = {ry}\n"
+                         f"  Estimated detector image at selected semi-angle {meta['spec']['max_angle_mrad']:g} mrad: "
+                         f"{nx} x {ny} ({nx * ny:,} pixels total); target: {search['target']} x {search['target']}\n"
+                         f"  Reciprocal steps: {dx:.6g}, {dy:.6g} 1/nm; pixel aspect ratio: {search['pixel_aspect_ratio']:.6g}\n"
+                         f"  Real-space FFT simulation grid: {details['grid']}; estimated workspace: {details['working_memory_estimate_mb']:g} MB")
+            if not search["target_reached"]:
+                lines.append("  Target not reached within 5% in both dimensions. Integer-cell tiling balances square pixels "
+                             "and target dimensions under the resource limits; a shortfall need not mean a memory shortage. "
+                             "No detector upscaling is applied.")
         counts = meta["preview"].get("element_counts", {})
         if counts:
             scope = "reference cell" if meta["method"] == "bloch" else "slab"
@@ -1753,6 +2216,9 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
         previous_mode = self.view_mode.value if self.result is not None or self.view_mode.value == "monochrome" else None
         self.refreshing = True
         self.result = (meta, arrays)
+        self.contrast_bounds = None
+        self.contrast_kind = None
+        self.auto_contrast.set_value(True)
         self.frame = 0
         self.frame_slider.props(f"max={max(1,len(meta['frames'])-1)}")
         self.frame_slider.set_value(0)
@@ -1827,7 +2293,10 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
                 selected = await asyncio.to_thread(backend.specimen_frame_meta, meta, index)
                 if request != self.specimen_request:
                     return
-                self.render_specimen(selected, camera=camera)
+                if self.specimen_preview_mode == "static":
+                    await self.render_static_specimen(selected)
+                else:
+                    self.render_specimen(selected, camera=camera)
                 self.update_specimen_frame_label()
             except Exception as exc:
                 if request == self.specimen_request:
@@ -1875,8 +2344,109 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
                 "Showing incident-beam-relative intensities for this frame.")
         return 1., "I / incident beam", ""
 
+    def reset_contrast(self):
+        self.contrast_bounds = None
+        self.auto_contrast.set_value(True)
+        self.render_result()
+
+    def toggle_auto_contrast(self, event):
+        if self.updating_contrast or self.refreshing:
+            return
+        if event.value:
+            self.contrast_bounds = None
+            self.render_result()
+        else:
+            self.commit_contrast(self.contrast_min.value, self.contrast_max.value)
+
+    def contrast_limits(self, divisor):
+        if self.auto_contrast.value or self.contrast_bounds is None:
+            return None
+        return np.asarray(self.contrast_bounds) / divisor
+
+    def commit_contrast(self, low, high):
+        if self.updating_contrast or not self.result:
+            return
+        try:
+            low, high = float(low), float(high)
+            contrast_domain([], "linear", 1e-16, (low, high))
+            if self.scale.value == "log" and high <= max(float(self.floor.value or 1e-8), 1e-16):
+                raise ValueError("For logarithmic contrast, maximum intensity must exceed Display floor.")
+        except (TypeError, ValueError) as exc:
+            self.contrast_note.set_text(str(exc))
+            return
+        detector = self.view_mode.value == "pixels" and f"pixels_{self.frame}" in self.result[1]
+        divisor, _, _ = self.display_normalization(detector)
+        self.contrast_bounds = (low * divisor, high * divisor)
+        self.updating_contrast = True
+        self.auto_contrast.set_value(False)
+        self.updating_contrast = False
+        self.render_result()
+
+    def set_contrast_numbers(self, _event=None):
+        values = (self.contrast_min.value, self.contrast_max.value)
+        if values != self.presented_contrast_values:
+            self.commit_contrast(*values)
+
+    def drag_contrast_limit(self, event):
+        if self.updating_contrast or not self.result:
+            return
+        data = event.args
+        if data.get("xaxis.autorange"):
+            self.reset_contrast()
+            return
+        zoom = data.get("xaxis.range")
+        if zoom is None and all(f"xaxis.range[{i}]" in data for i in (0, 1)):
+            zoom = [data[f"xaxis.range[{i}]"] for i in (0, 1)]
+        if zoom is not None:
+            try:
+                limits = np.asarray(zoom, dtype=float)
+                if limits.shape != (2,) or not np.isfinite(limits).all():
+                    return
+                if self.hist_log_x.value:
+                    limits = 10. ** np.clip(limits, -300, 300)
+                limits = np.maximum(limits, 0.)
+                if not np.allclose(limits, [self.contrast_min.value, self.contrast_max.value], rtol=1e-6, atol=0):
+                    self.commit_contrast(*limits)
+            except (TypeError, ValueError):
+                return
+            return
+
+    def render_histogram(self, raw, divisor, label, detector):
+        centers, widths, counts, domain = intensity_histogram(raw, self.hist_log_x.value)
+        limits = self.contrast_limits(divisor)
+        if limits is None:
+            limits = [0., max(float(np.max(raw, initial=0.)), float(self.floor.value or 1e-8))]
+        self.updating_contrast = True
+        try:
+            self.presented_contrast_values = tuple(float(v) for v in limits)
+            self.contrast_min.set_value(self.presented_contrast_values[0])
+            self.contrast_max.set_value(self.presented_contrast_values[1])
+            extent = list(domain) if self.auto_contrast.value else [float(limits[0]), float(limits[1])]
+            if self.hist_log_x.value:
+                extent[0] = max(extent[0], min(domain[0], extent[1] / 10))
+            ticks = intensity_ticks(*extent, logarithmic=self.hist_log_x.value)
+            if self.hist_log_x.value:
+                extent = np.log10(extent)
+        finally:
+            self.updating_contrast = False
+        self.contrast_note.set_text("")
+        fig = self.empty_figure()
+        fig.add_trace(go.Bar(x=centers.tolist(), y=counts.tolist(), width=widths.tolist(),
+            customdata=[format_intensity(v) for v in centers],
+            marker_color=self.simulator.theme.primary, hovertemplate="Intensity: %{customdata}<br>Count: %{y}<extra></extra>"))
+        fig.update_layout(title=dict(text="Raw pixel histogram" if detector else "Reflection intensity histogram", font_size=14),
+            xaxis=dict(title=label, type="log" if self.hist_log_x.value else "linear", range=list(extent), **ticks),
+            yaxis=dict(title="Pixels" if detector else "Reflections", type="log" if self.hist_log_y.value else "linear", fixedrange=True),
+            margin=dict(l=65, r=25, t=35, b=50), bargap=0, showlegend=False, dragmode="zoom",
+            uirevision=f"hist-{self.frame}-{self.hist_log_x.value}-{self.hist_log_y.value}-{list(extent)}")
+        options = self.plot_data(fig)
+        # Keep the double-click event, but let only CrysDiS reset the x range.
+        # Plotly's own reset otherwise emits a competing, sometimes delayed range.
+        options["config"].update(displayModeBar=False, doubleClick=False)
+        self.histogram.update_figure(options)
+
     def render_result(self):
-        if self.refreshing:
+        if self.refreshing or self.updating_contrast:
             return
         monochrome = self.view_mode.value == "monochrome"
         self.single_color_controls.set_visibility(monochrome)
@@ -1888,21 +2458,31 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
         i = self.frame
         floor = max(float(self.floor.value or 1e-8), 1e-16)
         detector = self.view_mode.value == "pixels" and f"pixels_{i}" in arrays
+        self.blur.set_enabled(detector)
+        self.blur_sigma.set_enabled(detector and self.blur.value)
+        if self.contrast_kind is not None and self.contrast_kind != detector:
+            self.contrast_bounds = None  # Pixel and integrated reflection units differ.
+            self.updating_contrast = True
+            self.auto_contrast.set_value(True)
+            self.updating_contrast = False
+        self.contrast_kind = detector
         divisor, intensity_label, note = self.display_normalization(detector)
         self.normalization_note.set_text(note)
         self.normalization_note.set_visibility(bool(note))
         colorbar_title = f"{self.scale.value}<br>{intensity_label}"
         colorscale = self.selected_colorscale()
+        limits = self.contrast_limits(divisor)
         fig = self.empty_figure()
         if detector:
             raw = arrays[f"pixels_{i}"] / divisor
             qx, qy = arrays[f"qx_{i}"], arrays[f"qy_{i}"]
-            if not self.central.value:
-                raw[np.argmin(abs(qx)), np.argmin(abs(qy))] = 0
-            z = display_values(raw, self.scale.value, floor)
+            displayed = detector_display(raw, qx, qy, self.blur_sigma.value or 1. if self.blur.value else 0., self.central.value)
+            z = display_values(displayed, self.scale.value, floor)
+            lower, upper = contrast_domain(displayed, self.scale.value, floor, limits)
             fig.add_trace(go.Heatmap(x=qx.tolist(), y=qy.tolist(), z=z.T.tolist(),
                           customdata=[[format_intensity(v) for v in row] for row in raw.T],
-                          colorscale=colorscale, colorbar=dict(title=colorbar_title),
+                          zmin=lower, zmax=upper, zsmooth="best" if self.blur.value else False,
+                          colorscale=colorscale, colorbar=dict(title=colorbar_title, **intensity_ticks(lower, upper)),
                           hovertemplate="qx: %{x:.5g} nm^-1<br>qy: %{y:.5g} nm^-1<br>" + intensity_label + ": %{customdata}<extra></extra>"))
             if self.labels.value:
                 label_divisor, _, _ = self.display_normalization()
@@ -1913,6 +2493,7 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
                                             shadow="0 0 2px #000, 0 0 2px #000"),
                                         hoverinfo="skip", showlegend=False))
         else:
+            raw = arrays["intensities"][i] / divisor
             pos, vals, labels = visible_reflections(arrays, i, floor, self.central.value, divisor=divisor)
             custom = [[label, format_intensity(v)] for label, v in zip(labels, vals)]
             if monochrome:
@@ -1920,18 +2501,41 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
                 marker = dict(size=sizes.tolist(), color=color, opacity=brightness.tolist(), line=dict(width=0))
                 fig.update_layout(plot_bgcolor="#000000", xaxis_showgrid=False, yaxis_showgrid=False)
             else:
+                lower, upper = contrast_domain(vals, self.scale.value, floor, limits)
                 marker = dict(size=10, color=display_values(vals, self.scale.value, floor).tolist(), colorscale=colorscale,
-                              showscale=True, colorbar=dict(title=colorbar_title))
+                              cmin=lower, cmax=upper, showscale=True, colorbar=dict(title=colorbar_title, **intensity_ticks(lower, upper)))
             fig.add_trace(go.Scatter(x=pos[:,0].tolist(), y=pos[:,1].tolist(), mode="markers+text" if self.labels.value else "markers",
                           text=labels if self.labels.value else None, textposition="top right", customdata=custom,
                           marker=marker, textfont=dict(color="#E5E7EB") if monochrome else None,
                           hovertemplate="%{customdata[0]}<br>" + intensity_label + ": %{customdata[1]}<br>qx: %{x:.5g} nm^-1<br>qy: %{y:.5g} nm^-1<extra></extra>"))
         fig.update_layout(xaxis=dict(title="qx (1/nm)", zeroline=False), yaxis=dict(title="qy (1/nm)", scaleanchor="x", scaleratio=1, zeroline=False))
         self.pattern.update_figure(self.plot_data(fig))
+        self.render_histogram(raw, divisor, intensity_label, detector)
         frame = meta["frames"][i]
-        self.frame_label.set_text(f"Frame {i+1}/{len(meta['frames'])} | thickness {frame['thickness_nm']:.6g} nm | rotation {frame['angle_deg']:.6g} deg")
+        settings = meta["spec"]
+        frame_text = f"Frame {i+1}/{len(meta['frames'])} | thickness {frame['thickness_nm']:.6g} nm | rotation {frame['angle_deg']:.6g} deg"
+        if f"pixels_{i}" in arrays:
+            nx, ny = arrays[f"pixels_{i}"].shape
+            frame_text += (f" | detector image at {settings['max_angle_mrad']:g} mrad: {nx} x {ny} "
+                           f"({nx * ny:,} pixels total)")
+            for axis in ("x", "y"):
+                coordinates = arrays[f"q{axis}_{i}"]
+                step = f"{abs(float(coordinates[1] - coordinates[0])):.3f} 1/nm" if len(coordinates) > 1 else "n/a"
+                frame_text += f" | pixel size dK{axis}: {step}"
+            for axis in ("x", "y"):
+                bounds = detector_axis_range(arrays[f"q{axis}_{i}"])
+                span = f"{bounds[0]:.3f} to {bounds[1]:.3f} 1/nm" if bounds is not None else "n/a"
+                frame_text += f" | q{axis} range: {span}"
+        info = backend.beam_sampling_info(settings["voltage_kv"],
+            settings["sampling_angstrom"] if settings["method"] == "multislice" else None)
+        frame_text += f" | wavelength: {info['wavelength_angstrom']:.6f} Å"
+        if "kmax_inv_nm" in info:
+            frame_text += (f" | Kmax (antialias): {info['kmax_inv_nm']:.3f} 1/nm"
+                           f" | max alpha_square: {info['alpha_square_mrad']:.3f} mrad")
+        self.frame_label.set_text(frame_text)
         order = np.argsort(arrays["intensities"][i])[::-1][:2000]
-        self.table.rows = [{"hkl": " ".join(str(int(n)) for n in arrays["hkl"][j]), "intensity": float(f"{arrays['intensities'][i,j]:.8g}"),
+        self.table.rows = [{"hkl": " ".join(str(int(n)) for n in arrays["hkl"][j]), "intensity": float(arrays["intensities"][i,j]),
+                           "intensity_text": format_intensity(arrays["intensities"][i,j]),
                            **{k: float(f"{v:.6g}") for k, v in zip(("qx", "qy", "qz"), arrays["positions"][i,j])}} for j in order]
         self.table.update()
         self.table_note.set_text(f"{len(order)} of {len(arrays['hkl'])} reflections; CSV contains all calculated reflections.")
@@ -1943,6 +2547,11 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
         peak = float(self.result[1]["intensities"][self.frame if frame is None else frame].max(initial=0.)) / divisor
         brightness, sizes = single_color_spot_style(values, peak, float(self.spot_size_scaling.value or 0.),
                                                     self.scale.value, max(float(self.floor.value or 1e-8), 1e-16))
+        limits = self.contrast_limits(divisor)
+        if limits is not None:
+            floor = max(float(self.floor.value or 1e-8), 1e-16)
+            lower, upper = contrast_domain(values, self.scale.value, floor, limits)
+            brightness = np.clip((display_values(values, self.scale.value, floor) - lower) / (upper - lower), 0., 1.)
         return color, brightness, sizes
 
     def render_curves(self):
@@ -1952,12 +2561,40 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
         rotation = meta["spec"]["experiment"] == "rotation"
         key = "angle_deg" if rotation else "thickness_nm"
         fig = self.empty_figure()
+        selected_values = []
         for selected in (self.reflections.value or [])[:24]:
             j = int(selected)
+            values = arrays["intensities"][:,j]
+            selected_values.extend(values)
             fig.add_trace(go.Scatter(x=[f[key] for f in meta["frames"]], y=arrays["intensities"][:,j].tolist(),
+                                    customdata=[format_intensity(v) for v in values],
+                                    hovertemplate=("Rotation: %{x:.3f} deg" if rotation else "Thickness: %{x:.3f} nm")
+                                        + "<br>I / incident beam: %{customdata}<extra>%{fullData.name}</extra>",
                                     name="(" + ",".join(str(int(n)) for n in arrays["hkl"][j]) + ")", mode="lines+markers"))
         fig.update_layout(xaxis_title="Rotation (deg)" if rotation else "Thickness (nm)", yaxis_title="Intensity / incident beam")
+        if selected_values:
+            fig.update_yaxes(**intensity_ticks(min(selected_values), max(selected_values)))
         self.curves.update_figure(self.plot_data(fig))
+
+    def update_curve_ticks(self, event):
+        data = event.args
+        if data.get("yaxis.autorange"):
+            self.render_curves()
+            return
+        span = data.get("yaxis.range")
+        if span is None and all(f"yaxis.range[{i}]" in data for i in (0, 1)):
+            span = [data[f"yaxis.range[{i}]"] for i in (0, 1)]
+        if span is None:
+            return
+        figure = copy.deepcopy(self.curves.figure)
+        for axis in ("xaxis", "yaxis"):
+            bounds = data.get(f"{axis}.range")
+            if bounds is None and all(f"{axis}.range[{i}]" in data for i in (0, 1)):
+                bounds = [data[f"{axis}.range[{i}]"] for i in (0, 1)]
+            if bounds is not None:
+                figure["layout"].setdefault(axis, {}).update(range=bounds, autorange=False)
+        figure["layout"]["yaxis"].update(intensity_ticks(*span))
+        self.curves.update_figure(figure)
 
     def render_potential(self):
         meta, arrays = self.result
@@ -2001,6 +2638,10 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
     async def image_png(self, kind):
         if kind == "specimen":
             async with self.specimen_frame_lock:
+                if self.specimen_preview_mode == "static" and self.static_preview_data is not None:
+                    return await asyncio.to_thread(self.static_specimen_bytes, self.preview_meta,
+                        size=self.image_dpi() * 4, background=str(self.export_background.value),
+                        transparent=self.export_transparent.value, hide_axes=self.export_hide_axes.value)
                 if self.specimen_fit_points is None:
                     raise ValueError("Display the specimen before exporting it. A skipped large preview is not rendered automatically.")
                 return await self.scene.png(self.image_dpi(), str(self.export_background.value),
@@ -2017,6 +2658,17 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
 
     async def write_specimen_series(self, archive, name):
         async with self.specimen_frame_lock:
+            if self.specimen_preview_mode == "static" and self.static_preview_data is not None:
+                for index in range(self.export_frame_count("specimen")):
+                    self.check_export_cancelled()
+                    self.export_progress.set_text(f"Specimen: {index+1} / {self.export_frame_count('specimen')}")
+                    selected = await asyncio.to_thread(backend.specimen_frame_meta, self.result[0], index)
+                    png = await asyncio.to_thread(self.static_specimen_bytes, selected,
+                        size=self.image_dpi() * 4, background=str(self.export_background.value),
+                        transparent=self.export_transparent.value, hide_axes=self.export_hide_axes.value)
+                    self.check_export_cancelled()
+                    archive.writestr(self.series_image_name(name, "specimen", index), png)
+                return
             if self.specimen_fit_points is None:
                 raise ValueError("Display the specimen before exporting its series.")
             original = self.preview_meta
@@ -2179,12 +2831,22 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
         detector = self.view_mode.value == "pixels" and f"pixels_{i}" in arrays
         divisor, intensity_label, _ = self.display_normalization(detector, frame=i)
         cmap = diffraction_colormap(self.selected_colorscale())
+        limits = self.contrast_limits(divisor)
         if detector:
             raw = arrays[f"pixels_{i}"] / divisor
             qx, qy = arrays[f"qx_{i}"], arrays[f"qy_{i}"]
-            if not self.central.value:
-                raw[np.argmin(abs(qx)), np.argmin(abs(qy))] = 0
-            artist = ax.pcolormesh(qx, qy, display_values(raw, self.scale.value, floor).T, cmap=cmap, shading="nearest")
+            displayed = detector_display(raw, qx, qy, self.blur_sigma.value or 1. if self.blur.value else 0., self.central.value)
+            lower, upper = contrast_domain(displayed, self.scale.value, floor, limits)
+            # Image interpolation only follows the optional Gaussian display filter.
+            dx = float(qx[1] - qx[0]) if len(qx) > 1 else 1.
+            dy = float(qy[1] - qy[0]) if len(qy) > 1 else 1.
+            if self.blur.value:
+                artist = ax.imshow(display_values(displayed, self.scale.value, floor).T, origin="lower",
+                    extent=(qx[0]-dx/2, qx[-1]+dx/2, qy[0]-dy/2, qy[-1]+dy/2), cmap=cmap,
+                    vmin=lower, vmax=upper, interpolation="bilinear")
+            else:
+                artist = ax.pcolormesh(qx, qy, display_values(displayed, self.scale.value, floor).T,
+                    cmap=cmap, shading="nearest", vmin=lower, vmax=upper)
             if self.labels.value and not hide_labels:
                 from matplotlib import patheffects
                 label_divisor, _, _ = self.display_normalization(frame=i)
@@ -2208,13 +2870,17 @@ Converge the reciprocal/excitation cutoffs for Bloch waves, or sampling/slices/c
                 for text in (ax.title, ax.xaxis.label, ax.yaxis.label):
                     text.set_color("white")
             else:
-                artist = ax.scatter(pos[:,0], pos[:,1], c=display_values(vals, self.scale.value, floor), cmap=cmap, s=28)
+                lower, upper = contrast_domain(vals, self.scale.value, floor, limits)
+                artist = ax.scatter(pos[:,0], pos[:,1], c=display_values(vals, self.scale.value, floor), cmap=cmap,
+                                    vmin=lower, vmax=upper, s=28)
             if self.labels.value and not hide_labels:
                 for xy, label in zip(pos, labels):
                     ax.annotate(label, xy[:2], xytext=(4,4), textcoords="offset points", fontsize=7,
                                 color="white" if monochrome else "black")
         if not monochrome:
-            fig.colorbar(artist, ax=ax, label=self.scale.value + " " + intensity_label)
+            from matplotlib.ticker import FuncFormatter
+            fig.colorbar(artist, ax=ax, label=self.scale.value + " " + intensity_label,
+                         format=FuncFormatter(lambda value, _pos: format_intensity(value)))
         ax.set(xlabel="qx (1/nm)", ylabel="qy (1/nm)", aspect="equal", title=meta["spec"]["source"]["name"])
         return self.finish_plot_png(fig)
 

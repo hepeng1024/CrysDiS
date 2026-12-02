@@ -2205,11 +2205,11 @@ def plane_normal_to_cart(values: tuple[int, ...], model: CrystalModel) -> np.nda
 
 def diffraction_intensity_text(intensity: float) -> str:
     if intensity == 0:
-        return "0"
+        return "0.000"
     if 0 < intensity < 0.01:
         mantissa, exponent = f"{intensity:.3e}".split("e")
-        return f"{mantissa.rstrip('0').rstrip('.')}e{int(exponent)}"
-    return f"{intensity:.4f}"
+        return f"{mantissa}e{int(exponent)}"
+    return f"{intensity:.3f}"
 
 
 def diffraction_label_for_hkl(
@@ -8142,7 +8142,7 @@ Both builder Save buttons and **Export as CIF** check the sum of occupancies at 
 - `Advanced` contains simulation method, voltage, thickness, max hkl, camera length, intensity threshold, spot scaling, intensity compression, auto sync, snap-back view, and hexagonal four-index labeling.
 - `Uniform spot brightness` in Advanced gives every surviving reflection the same brightness. The threshold still uses compressed relative intensities, and the `Compression factor` remains adjustable from 0 to 200 in either brightness mode. Zero disables compression, leaving normalized intensities unchanged; 1 still enhances weak spots. Switching brightness modes does not change which spots pass the threshold. Spot sizes remain independently intensity-scaled; set `Spot size scaling effect` to zero for equal-sized spots. This setting also applies to combo patterns, image previews, and exports.
 - `Spot intensity threshold` accepts scientific notation down to `1e-10`; its default is `1e-4`. This is a visibility cutoff after compression, not a test of whether a reflection is symmetry-forbidden. The Ewald method's separate raw-intensity cutoff is unchanged. Hover over the Advanced controls for help.
-- Diffraction hover labels show relative intensities below `0.01` in scientific notation, such as `1e-5` or `1.235e-5`. Larger values retain four decimal places; exact zero is shown as `0`. This formatting does not change the calculated intensity.
+- Diffraction hover labels show relative intensities below `0.01` in scientific notation, such as `1.000e-5` or `1.235e-5`. Larger values use three decimal places; exact zero is shown as `0.000`. This formatting does not change the calculated intensity.
 
 ### Combo panels
 Use `Combo panel` to overlay diffraction patterns from multiple ordinary panels. This is useful for multiphase comparisons.
