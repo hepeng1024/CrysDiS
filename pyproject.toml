@@ -18,6 +18,7 @@ dependencies = [
     "ase",
     "dask!=2025.12.*,!=2026.1.0,!=2026.1.1,>=2022.12.1",
     "threadpoolctl",
+    "psutil>=5.9",
 ]
 
 [project.optional-dependencies]
@@ -36,10 +37,11 @@ package = [
 
 [project.scripts]
 crysdis = "CrysDiS:main"
+crysdis-saed-batch = "CrysDiS_batch:main"
 
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["CrysDiS", "CrysDiS_animation", "CrysDiS_markers", "CrysDiS_views", "CrysDiS_abtem", "CrysDiS_abtem_backend", "CrysDiS_startup"]
+py-modules = ["CrysDiS", "CrysDiS_animation", "CrysDiS_markers", "CrysDiS_views", "CrysDiS_abtem", "CrysDiS_abtem_backend", "CrysDiS_batch", "CrysDiS_startup"]

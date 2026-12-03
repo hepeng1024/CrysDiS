@@ -13,7 +13,7 @@ RUN apt-get update \
 
 COPY pyproject.toml ./
 COPY README.md ./
-COPY CrysDiS.py CrysDiS_animation.py CrysDiS_markers.py CrysDiS_views.py CrysDiS_abtem.py CrysDiS_abtem_backend.py CrysDiS_startup.py ./
+COPY CrysDiS.py CrysDiS_animation.py CrysDiS_markers.py CrysDiS_views.py CrysDiS_abtem.py CrysDiS_abtem_backend.py CrysDiS_batch.py CrysDiS_startup.py ./
 COPY custom_crystals_local.json ./
 
 # Fail during the build if the source list drifts from the package metadata.

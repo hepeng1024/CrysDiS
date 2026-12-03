@@ -24,6 +24,7 @@ from typing import Any, Callable
 import numpy as np
 
 PROJECT_FORMAT = "crysdis-saed"
+JOB_FORMAT = "crysdis-saed-job"
 MAX_PROJECT_BYTES = 256 * 1024 * 1024
 MAX_ATOMS = 10_000_000
 MAX_FRAMES = 101
@@ -38,6 +39,27 @@ MAX_AUTO_REPEATS = 4096
 DETECTOR_GRID_TARGETS = (128, 256, 512, 1024, 2048, 4096)
 AFFINE_NUMERICAL_TOLERANCE_PERCENT = 1e-4
 AFFINE_COMPARISON_EPS_PERCENT = 1e-7
+
+
+@dataclass(frozen=True)
+class RuntimeResources:
+    """Local batch overrides, kept separate from the portable GUI parameters."""
+    workers: int
+    memory_mb: int | None
+
+    def __post_init__(self):
+        if type(self.workers) is not int or self.workers < 1:
+            raise ValueError("Runtime workers must be a positive integer.")
+        if self.memory_mb is not None and (type(self.memory_mb) is not int or self.memory_mb < 128):
+            raise ValueError("Runtime memory must be at least 128 MB, or null for no memory-budget check.")
+
+    @property
+    def memory_bytes(self):
+        return math.inf if self.memory_mb is None else self.memory_mb * 1024**2
+
+
+def compute_resources(spec, resources=None):
+    return resources if resources is not None else RuntimeResources(spec.workers, spec.memory_mb)
 
 
 @dataclass
@@ -250,14 +272,14 @@ def detector_grid_shape(lengths_angstrom, angle_mrad, voltage_kv):
     return (2 * np.ceil(qmax * np.asarray(lengths_angstrom[:2])).astype(int) + 1)
 
 
-def multislice_memory_bytes(spec, grid, detector_grid):
+def multislice_memory_bytes(spec, grid, detector_grid, resources=None):
     frames = spec.series_count if spec.experiment in {"rotation", "thickness"} else 1
-    working = int(np.prod(grid)) * (16 if spec.precision == "float64" else 8) * 16 * spec.workers
+    working = int(np.prod(grid)) * (16 if spec.precision == "float64" else 8) * 16 * compute_resources(spec, resources).workers
     output = int(np.prod(detector_grid)) * 8 * frames
     return working, working + 2 * output
 
 
-def square_pixel_repeats(spec, lengths, atoms_per_repeat, nz):
+def square_pixel_repeats(spec, lengths, atoms_per_repeat, nz, resources=None):
     """Search physical tiling, without interpolating intensities or straining a cell."""
     xy = np.asarray(lengths[:2], dtype=float)
     info = beam_sampling_info(spec.voltage_kv, spec.sampling_angstrom)
@@ -280,7 +302,8 @@ def square_pixel_repeats(spec, lengths, atoms_per_repeat, nz):
     qmax = spec.max_angle_mrad / (1000 * wavelength)
     dy = 2 * np.ceil(qmax * ly).astype(int) + 1
     frames = spec.series_count if spec.experiment in {"rotation", "thickness"} else 1
-    bytes_per_grid = (16 if spec.precision == "float64" else 8) * 16 * spec.workers
+    resources = compute_resources(spec, resources)
+    bytes_per_grid = (16 if spec.precision == "float64" else 8) * 16 * resources.workers
     best = None
     for x in range(1, int(maximum[0]) + 1):
         lx = xy[0] * x
@@ -288,7 +311,7 @@ def square_pixel_repeats(spec, lengths, atoms_per_repeat, nz):
         dx = 2 * math.ceil(qmax * lx) + 1
         memory = gx * gy * bytes_per_grid + dx * dy * 16 * frames
         allowed = ((atoms_per_repeat * nz * x * ys <= MAX_ATOMS) &
-                   (memory <= spec.memory_mb * 1024**2) & (dy <= gy) & (dx <= gx))
+                   (memory <= resources.memory_bytes) & (dy <= gy) & (dx <= gx))
         # Favor equal reciprocal steps as well as the requested number of samples.
         score = (4 * np.log(lx / ly)**2 + np.log(dx / spec.detector_grid_target)**2
                  + np.log(dy / spec.detector_grid_target)**2)
@@ -309,9 +332,10 @@ def square_pixel_repeats(spec, lengths, atoms_per_repeat, nz):
         target_reached=bool(np.max(abs(shape / spec.detector_grid_target - 1)) <= .05))
 
 
-def prepare_multislice(spec: SimulationSpec, atoms, *, include_geometry=False):
+def prepare_multislice(spec: SimulationSpec, atoms, *, include_geometry=False, resources=None):
     import abtem
     from ase import Atoms
+    resources = compute_resources(spec, resources)
     groups = chemical_groups(spec)
     disordered = any(len(group) != 1 or abs(group[0][1] - 1.) > 1e-6 for group in groups.values())
     positions, populations = list(groups), list(groups.values())
@@ -350,7 +374,7 @@ def prepare_multislice(spec: SimulationSpec, atoms, *, include_geometry=False):
     repeats = (spec.repeat_x, spec.repeat_y)
     search = None
     if spec.auto_square_pixels:
-        repeats, search = square_pixel_repeats(spec, orthogonal.cell.lengths(), len(orthogonal), nz)
+        repeats, search = square_pixel_repeats(spec, orthogonal.cell.lengths(), len(orthogonal), nz, resources)
     if len(orthogonal) * repeats[0] * repeats[1] * nz > MAX_ATOMS:
         raise ValueError(f"Prepared slab would exceed {MAX_ATOMS:,} atoms before the thickness cut. Reduce thickness or lateral repetitions.")
     extent = orthogonal.cell.lengths()[:2] * repeats
@@ -361,10 +385,10 @@ def prepare_multislice(spec: SimulationSpec, atoms, *, include_geometry=False):
         raise ValueError(f"Requested grid/slices are too large ({grid.tolist()}, {slices} slices). "
                          f"The FFT grid edge limit is {spec.max_grid_points}. Use coarser sampling or a smaller slab; "
                          "raise the grid limit only if the memory/atom budgets also permit it.")
-    memory, _ = multislice_memory_bytes(spec, grid, detector_grid)
-    if memory > spec.memory_mb * 1024**2:
+    memory, _ = multislice_memory_bytes(spec, grid, detector_grid, resources)
+    if memory > resources.memory_bytes:
         raise ValueError(f"Estimated multislice working memory {memory / 1024**2:.0f} MB exceeds the "
-                         f"{spec.memory_mb} MB budget (grid {grid[0]} x {grid[1]}, {spec.workers} CPU workers). "
+                         f"{resources.memory_mb} MB budget (grid {grid[0]} x {grid[1]}, {resources.workers} CPU workers). "
                          "Increase XY sampling for a coarser grid, decrease Repeat x/y or CPU workers, "
                          "or raise Memory budget only if sufficient RAM is available.")
     slab = orthogonal * (*repeats, nz)
@@ -458,6 +482,33 @@ def preview_atoms(atoms, source=None, merge_sites=False) -> dict:
     return preview
 
 
+def specimen_frame_summary(meta, index):
+    """Describe a frame without tiling atoms; counts exclude display-only copies."""
+    frame = meta["specimen_frames"][index]
+    geometry = meta["specimen_geometries"][frame["geometry"]]
+    preview = geometry["preview"]
+    details = dict(geometry["preflight"])
+    if meta["method"] == "multislice":
+        cell = np.asarray(preview["cell_nm"], dtype=float).copy()
+        nz = max(1, math.ceil((frame["thickness_nm"] - 1e-8) / cell[2, 2]))
+        count = len(preview["symbols"]) * math.prod(geometry["repeat_xy"]) * nz
+        cell[0] *= geometry["repeat_xy"][0]
+        cell[1] *= geometry["repeat_xy"][1]
+        cell[2, 2] = frame["thickness_nm"]
+        preview = dict(cell_nm=cell.tolist(), atom_count_upper_bound=count)
+        details["slab_cell_nm"] = preview["cell_nm"]
+        full_thickness = geometry["preflight"]["slab_cell_nm"][2][2]
+        details["slices"] = round(frame["thickness_nm"] / full_thickness * geometry["preflight"]["slices"])
+    result = dict(meta, preview=preview, preview_repeat=geometry["preview"], preview_preflight=details,
+                  preview_angle_deg=frame["angle_deg"], preview_thickness_nm=frame["thickness_nm"],
+                  deferred_specimen_index=index)
+    counts = meta.get("configuration_atom_counts")
+    if counts:
+        orientation = frame["geometry"] if meta["spec"]["experiment"] == "rotation" else 0
+        result["configuration_atom_counts"] = [counts[orientation]]
+    return result
+
+
 def specimen_frame_meta(meta, index):
     """Rebuild a saved prepared geometry, without an orthogonal-cell search or simulation."""
     from ase import Atoms
@@ -489,30 +540,47 @@ def specimen_frame_meta(meta, index):
     return result
 
 
-def simulate(spec: SimulationSpec, report: Callable = lambda *a, **k: None, prepare_only=False) -> tuple[dict, dict]:
+def simulate(spec: SimulationSpec, report: Callable = lambda *a, **k: None, prepare_only=False,
+             *, resources: RuntimeResources | None = None, compact_preview=False) -> tuple[dict, dict]:
+    """Calculate results, optionally retaining only repeat geometry for multislice previews.
+
+    Prepare-only and beam-tilt precession retain their ordinary previews.
+    """
     import abtem
     import dask
     from threadpoolctl import threadpool_limits
     spec.validate()
+    runtime = compute_resources(spec, resources)
+    # Bloch's dense eigensolve benefits from BLAS threads; avoid nested Dask/BLAS pools.
+    blas_threads = runtime.workers if resources is not None and spec.method == "bloch" else 1
+    dask_workers = 1 if blas_threads > 1 else runtime.workers
     with abtem.config.set({"device": "cpu", "fft": "numpy", "precision": spec.precision,
                            "diagnostics.progress_bar": False, "diagnostics.task_progress": False}), \
-         dask.config.set(scheduler="threads", num_workers=spec.workers), threadpool_limits(limits=1):
-        return _simulate(spec, report, prepare_only)
+         dask.config.set(scheduler="threads", num_workers=dask_workers), threadpool_limits(limits=blas_threads):
+        meta, arrays = _simulate(spec, report, prepare_only, runtime, compact_preview=compact_preview)
+    if resources is not None:
+        meta["runtime_resources"] = dict(asdict(runtime), dask_workers=dask_workers, blas_threads=blas_threads)
+    return meta, arrays
 
 
-def _simulate(spec, report, prepare_only):
+def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=False):
     import abtem
     from abtem.bloch import BlochWaves, StructureFactor
     from scipy.spatial.transform import Rotation
     import importlib.metadata
 
+    resources = compute_resources(spec, resources)
     start = time.monotonic()
     atoms, occupancy = base_atoms(spec)
     meta = {"spec": asdict(spec), "versions": {p: importlib.metadata.version(p) for p in ("abtem", "ase", "numpy")},
             "warnings": [], "frames": [], "method": spec.method, "preview": preview_atoms(atoms, spec.source, merge_sites=True)}
     arrays: dict[str, np.ndarray] = {}
+    compact_preview = bool(compact_preview and not prepare_only and spec.method == "multislice"
+                           and spec.experiment != "precession")
+    if compact_preview:
+        meta["compact_preview"] = True
     inspect_series = not prepare_only and (spec.experiment in {"rotation", "thickness"} or
-                                          spec.experiment == "precession" and spec.method == "bloch")
+                                          spec.experiment == "precession" and spec.method == "bloch" or compact_preview)
     if inspect_series:
         meta.update(specimen_geometries=[], specimen_frames=[])
     if spec.experiment == "rotation":
@@ -539,7 +607,7 @@ def _simulate(spec, report, prepare_only):
         if spec.method == "bloch":
             from abtem.bloch.utils import reciprocal_space_gpts
             candidates = math.prod(reciprocal_space_gpts(oriented.cell, 2 * spec.g_max_inv_nm / 10))
-            if candidates > 2_000_000 or candidates * 128 > spec.memory_mb * 1024**2:
+            if candidates > 2_000_000 or candidates * 128 > resources.memory_bytes:
                 raise ValueError("The structure-factor search exceeds the memory budget. Reduce the reciprocal cutoff or use a smaller crystallographic unit cell.")
             centering = "P" if spec.centering == "auto" and np.any(occupancy != 1) else spec.centering
             if spec.centering == "auto" and centering == "P":
@@ -552,7 +620,7 @@ def _simulate(spec, report, prepare_only):
                             g_max=spec.g_max_inv_nm / 10, centering=centering)
             estimate = bw.structure_matrix_nbytes * 8
             meta["preflight"] = {"beams": len(bw), "working_memory_estimate_mb": round(estimate / 1024**2, 1)}
-            if len(bw) > spec.max_beams or estimate > spec.memory_mb * 1024**2:
+            if len(bw) > spec.max_beams or estimate > resources.memory_bytes:
                 raise ValueError(f"Bloch calculation has {len(bw)} beams; estimated matrix workspace {estimate/1024**2:.0f} MB. Reduce reciprocal/excitation cutoffs or raise the explicit limits.")
             if angle_index == 0 and spec.experiment != "precession":
                 meta["preview"] = preview_atoms(oriented, spec.source, merge_sites=True)
@@ -575,7 +643,7 @@ def _simulate(spec, report, prepare_only):
                 records.append((result.miller_indices, values[ti], coords[min(ti, len(coords)-1)]))
                 meta["frames"].append({"thickness_nm": float(thickness / 10), "angle_deg": float(angle)})
         else:
-            slab, reference_cell, populations, details = prepare_multislice(spec, oriented, include_geometry=True)
+            slab, reference_cell, populations, details = prepare_multislice(spec, oriented, include_geometry=True, resources=resources)
             repeat_preview = details.pop("repeat_preview", None)
             meta["preflight"] = details
             if spec.auto_square_pixels:
@@ -594,7 +662,7 @@ def _simulate(spec, report, prepare_only):
                         "These dimensions are for the selected detector semi-angle, not the maximum allowed angle. "
                         "No image upscaling was used. Review Prepared cell for the chosen tiling and resource estimates.")
             if angle_index == 0:
-                meta["preview"] = preview_atoms(slab, spec.source)
+                meta["preview"] = repeat_preview if compact_preview else preview_atoms(slab, spec.source)
                 meta["preview_repeat"] = repeat_preview
                 meta["preview_angle_deg"] = float(angle)
                 meta["preview_preflight"] = details
@@ -622,11 +690,11 @@ def _simulate(spec, report, prepare_only):
             # Exit indices -1 and n-1 mean the entrance and the exit of slice n.
             stored_frames = len(selected) * (len(angles) if spec.experiment == "rotation" else 1)
             output_bytes = int(np.prod(details["detector_grid_estimate"])) * 8 * stored_frames
-            working_bytes, _ = multislice_memory_bytes(spec, details["grid"], details["detector_grid_estimate"])
-            if working_bytes + 2 * output_bytes > spec.memory_mb * 1024**2:
+            working_bytes, _ = multislice_memory_bytes(spec, details["grid"], details["detector_grid_estimate"], resources)
+            if working_bytes + 2 * output_bytes > resources.memory_bytes:
                 raise ValueError(f"Estimated multislice workspace plus detector output "
                                  f"{(working_bytes + 2 * output_bytes) / 1024**2:.0f} MB exceeds the "
-                                 f"{spec.memory_mb} MB budget. Increase XY sampling for a coarser grid, "
+                                 f"{resources.memory_mb} MB budget. Increase XY sampling for a coarser grid, "
                                  "decrease Repeat x/y, CPU workers or series points, or raise Memory budget "
                                  "only if sufficient RAM is available.")
             total = None
@@ -727,12 +795,34 @@ def project_bytes(spec: SimulationSpec, result: tuple[dict, dict] | None = None)
     return out.getvalue()
 
 
-def read_project(data: bytes) -> tuple[SimulationSpec, tuple[dict, dict] | None]:
+def job_bytes(spec: SimulationSpec, name: str = "") -> bytes:
+    spec.validate()
+    return (json.dumps(dict(format=JOB_FORMAT, version=1, name=name or spec.source.get("name", "saed"),
+                            spec=asdict(spec)), indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
+def read_job(data: bytes) -> tuple[str, SimulationSpec]:
     if len(data) > MAX_PROJECT_BYTES:
-        raise ValueError("Project exceeds the 256 MB import limit.")
+        raise ValueError("Job file exceeds the import limit.")
+    info = json.loads(data)
+    if info.get("format") != JOB_FORMAT or info.get("version") != 1:
+        raise ValueError("Unsupported SAED job format/version. Export this job from CrysDiS again.")
+    name = info.get("name", "saed")
+    if not isinstance(name, str) or not name.strip() or len(name) > 500:
+        raise ValueError("Job name must contain 1 to 500 characters.")
+    return name, SimulationSpec.from_dict(info["spec"])
+
+
+def read_project(data: bytes, *, max_bytes=MAX_PROJECT_BYTES) -> tuple[SimulationSpec, tuple[dict, dict] | None]:
+    if type(max_bytes) is not int or max_bytes < 1:
+        raise ValueError("Project import limit must be a positive byte count.")
+    if len(data) > max_bytes:
+        raise ValueError(f"Project exceeds the {max_bytes / 1024**2:g} MB import limit. Free memory or use a machine with more available RAM.")
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        if sum(i.file_size for i in archive.infolist()) > MAX_PROJECT_BYTES:
-            raise ValueError("Expanded project exceeds the import limit.")
+        expanded = sum(i.file_size for i in archive.infolist())
+        if expanded > max_bytes:
+            raise ValueError(f"Expanded project exceeds the {max_bytes / 1024**2:g} MB import limit. "
+                             "Free memory or use a machine with more available RAM.")
         info = json.loads(archive.read("experiment.json"))
         if info.get("format") != PROJECT_FORMAT or info.get("version") != 1:
             raise ValueError("Unsupported SAED project version.")
@@ -742,8 +832,10 @@ def read_project(data: bytes) -> tuple[SimulationSpec, tuple[dict, dict] | None]
             meta = json.loads(archive.read("result.json"))
             binary = archive.read("arrays.npz")
             with zipfile.ZipFile(io.BytesIO(binary)) as inner:
-                if len(inner.infolist()) > 3 * MAX_FRAMES + 10 or sum(i.file_size for i in inner.infolist()) > MAX_PROJECT_BYTES:
-                    raise ValueError("Expanded numerical arrays exceed the import limit.")
+                if (len(inner.infolist()) > 3 * MAX_FRAMES + 10
+                        or expanded - len(binary) + sum(i.file_size for i in inner.infolist()) > max_bytes):
+                    raise ValueError(f"Expanded numerical arrays exceed the {max_bytes / 1024**2:g} MB import limit. "
+                                     "Free memory or use a machine with more available RAM.")
                 # Check declared array shapes before NumPy allocates from untrusted headers.
                 for entry in inner.infolist():
                     with inner.open(entry) as stream:
@@ -755,7 +847,7 @@ def read_project(data: bytes) -> tuple[SimulationSpec, tuple[dict, dict] | None]
                         else:
                             raise ValueError("Unsupported numerical array format.")
                         size = math.prod(shape) * dtype.itemsize
-                        if dtype.kind not in "fiu" or size > entry.file_size - stream.tell() or size > MAX_PROJECT_BYTES:
+                        if dtype.kind not in "fiu" or size > entry.file_size - stream.tell() or size > max_bytes:
                             raise ValueError("Invalid numerical array header.")
             with np.load(io.BytesIO(binary), allow_pickle=False) as loaded:
                 arrays = {name: loaded[name] for name in loaded.files}
@@ -862,15 +954,6 @@ def reflection_csv(meta, arrays) -> bytes:
         for hkl, position, intensity in zip(arrays["hkl"], arrays["positions"][i], arrays["intensities"][i]):
             writer.writerow([i+1, frame["thickness_nm"], frame["angle_deg"], *hkl, *position, f"{intensity:.12g}"])
     return out.getvalue().encode()
-
-
-def reproducible_script(spec):
-    # Uses the same adapter, whose input is a complete physical structure snapshot.
-    return ("import json\nimport numpy as np\nfrom CrysDiS_abtem_backend import SimulationSpec, simulate\n\n"
-            "settings = json.loads(" + repr(json.dumps(asdict(spec), allow_nan=False)) + ")\n"
-            "metadata, arrays = simulate(SimulationSpec.from_dict(settings), lambda stage, progress: print(stage))\n"
-            "np.savez_compressed('saed_results.npz', **arrays)\n"
-            "with open('saed_results.json', 'w') as f:\n    json.dump(metadata, f, indent=2)\n").encode()
 
 
 def write_json(path: Path, value):

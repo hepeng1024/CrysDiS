@@ -45,6 +45,16 @@ class ImageExportCancelled(Exception):
     pass
 
 
+def project_import_limit_bytes():
+    """Reserve memory for decompression, array copies and plotting, including on hosts."""
+    from CrysDiS_batch import machine_resources
+    try:
+        _, budget_mb = machine_resources()  # 75% of available RAM; use two-thirds for a 50% import allowance.
+        return max(1, min(16 * 1024**3, budget_mb * 1024**2 * 2 // 3))
+    except (OSError, ValueError, RuntimeError):
+        return backend.MAX_PROJECT_BYTES
+
+
 def specimen_atom_batch(group_id, positions, colors, sectors, radius):
     """Compact GPU input: exact atom membership, float32 display coordinates."""
     palette, lookup = [], {}
@@ -937,6 +947,7 @@ class DynamicalWorkspace:
         self.refreshing = False
         self.updating_contrast = False
         self.contrast_bounds = None  # Incident-beam units, independent of normalization.
+        self.histogram_bounds = None  # Explicit zoom only; independent of frozen color limits.
         self.contrast_kind = None
         self.presented_contrast_values = None
         self.sections = {}
@@ -985,8 +996,10 @@ class DynamicalWorkspace:
                 ui.button(icon="arrow_back", on_click=self.hide).props("flat round aria-label='Return to crystal viewer'").tooltip("Return to crystal viewer")
                 ui.label("Dynamical SAED").classes("text-xl font-semibold")
                 ui.space()
-                ui.button("Open", icon="folder_open", on_click=lambda: self.project_dialog.open()).props("flat dense")
+                ui.button("Open", icon="folder_open", on_click=self.open_project_dialog).props("flat dense")
                 ui.button("Save project", icon="save", on_click=self.save_project).props("flat dense")
+                ui.button("Export job", icon="file_download", on_click=self.open_job_export).props("flat dense").tooltip(
+                    "Export the current structure and simulation inputs for the headless batch runner. No calculation required.")
                 ui.button("New", icon="add", on_click=self.new_project).props("flat dense")
                 ui.button(icon="help_outline", on_click=self.help_dialog).props("flat round").tooltip("Simulation methods and units")
             if not self.available:
@@ -1069,7 +1082,7 @@ class DynamicalWorkspace:
                             self.cell_details.set_visibility(False)
                         with ui.tab_panel("diffraction"):
                             with ui.row().classes("w-full items-center gap-3"):
-                                self.view_mode = ui.select({"indexed": "Indexed spots", "monochrome": "Single-color spots", "pixels": "Detector pixels"}, value="indexed", label="Display",
+                                self.view_mode = ui.select({"indexed": "Indexed spots", "monochrome": "Single-color spots", "pixels": "Detector pixels"}, value="pixels", label="Display",
                                                            on_change=lambda _: self.render_result()).props("dense outlined").classes("w-48")
                                 self.scale = ui.select({"log": "Logarithmic", "sqrt": "Square root", "linear": "Linear"}, value="log", label="Contrast",
                                                        on_change=lambda _: self.render_result()).props("dense outlined").classes("w-36")
@@ -1114,7 +1127,6 @@ class DynamicalWorkspace:
                                     widget.tooltip("Color limits only, in the current normalization units. Hover, curves and numerical exports retain the original intensities.")
                                 self.hist_log_x = ui.checkbox("Log intensity axis", value=True, on_change=lambda _: self.render_result())
                                 self.hist_log_y = ui.checkbox("Log counts", value=True, on_change=lambda _: self.render_result())
-                                ui.button(icon="restart_alt", on_click=self.reset_contrast).props("flat round").tooltip("Reset contrast limits and histogram zoom")
                             self.contrast_note = ui.label("").classes("text-sm text-warning")
                             self.frame_slider = ui.slider(min=0, max=1, step=1, value=0, on_change=self.change_frame).props('aria-label="Diffraction frame"').classes("saed-series-slider")
                             self.frame_slider.set_visibility(False)
@@ -1300,14 +1312,22 @@ class DynamicalWorkspace:
             ui.button("Cancel", on_click=self.cif_dialog.close).props("flat")
         with ui.dialog() as self.project_dialog, ui.card().classes("w-96 max-w-full"):
             ui.label("Open SAED project").classes("text-lg")
-            ui.upload(on_upload=self.import_project, auto_upload=True, max_file_size=backend.MAX_PROJECT_BYTES).props('accept=".zip,.saed"').classes("w-full")
+            self.project_upload = ui.upload(on_upload=self.import_project, auto_upload=True,
+                max_file_size=project_import_limit_bytes(), on_rejected=self.project_upload_rejected
+                ).props('accept=".zip,.saed"').classes("w-full")
             ui.button("Cancel", on_click=self.project_dialog.close).props("flat")
+        with ui.dialog() as self.job_export_dialog, ui.card().classes("w-[480px] max-w-full"):
+            ui.label("Export simulation job").classes("text-lg")
+            self.job_export_name = ui.input("Job name").props("outlined dense").classes("w-full")
+            with ui.row().classes("w-full justify-end"):
+                ui.button("Cancel", on_click=self.job_export_dialog.close).props("flat")
+                ui.button("Save job", icon="save", on_click=self.export_job)
         with ui.dialog() as self.export_dialog, ui.card().classes("w-[480px] max-w-full"):
             ui.label("Export result").classes("text-lg")
             with ui.column().classes("w-full gap-4") as self.export_fields:
                 self.export_name = ui.input("File name base", value="saed").props("outlined dense").classes("w-full")
                 self.export_format_options = {"png": "Images (PNG)", "csv": "All indexed intensities (CSV)",
-                                               "npz": "Raw numerical arrays (NPZ)", "project": "Experiment + result (ZIP)", "python": "Python recipe"}
+                                               "npz": "Raw numerical arrays (NPZ)", "project": "Experiment + result (ZIP)"}
                 self.export_format = ui.select(self.export_format_options, value="png", label="Format").props("outlined dense").classes("w-full")
                 with ui.row().classes("w-full gap-3") as self.export_images:
                     self.export_specimen = ui.checkbox("Specimen", value=False)
@@ -1407,6 +1427,12 @@ Calculate dynamical electron diffraction using abTEM. Both methods include repea
 4. Inspect the diffraction pattern, histogram, reflections and intensity curves. Series sliders select individual frames where available.
 5. Use **Export result** for images or numerical data. Save the experiment with results, or enable automatic saving, to retain a completed calculation.
 
+### Headless batch calculations
+- **Export job** saves the current structure and simulation settings without running a calculation. Export one job for each desired experiment.
+- Run these files sequentially with `python CrysDiS_batch.py jobs --output results` in a Python environment containing the project dependencies. The runner prompts once for CPU workers and memory, then uses a separate process for each job without a browser or specimen rendering.
+- Successful calculations are saved as `.saed.zip` projects. Failed jobs are logged and skipped; scientific tolerances are not relaxed. `--resume` skips verified completed results.
+- Use **Open** to analyze saved results. Archive and expanded-array sizes are checked automatically against available memory, including hosting limits. Loading and plotting need additional RAM; specimen reconstruction waits until a preview is requested.
+
 ### Simulation methods
 - **Multislice:** propagates a plane wave through a finite-thickness, laterally periodic slab. Frozen phonons and sampled chemical configurations are averaged as **intensities**, not amplitudes. Cell orthogonalization never silently applies an appreciable affine adjustment.
 - **Bloch waves:** couples reciprocal-lattice beams in a periodic crystal. Average site occupancies and Debye-Waller damping describe the coherent average potential; they do not include diffuse scattering.
@@ -1461,7 +1487,8 @@ The log displays affine deviations below 1e-12 from the identity as zero (below 
 
 ### Histogram contrast and Gaussian blur
 - **Minimum / maximum intensity:** set the color range, not a physical detector full-well capacity. Values outside it receive the endpoint colors. Limits use the selected normalization in linear units, even with logarithmic contrast.
-- **Histogram zoom:** drag horizontally to zoom and set both limits, or enter limits directly. Double-click or Reset restores automatic contrast and the full histogram.
+- **Histogram zoom:** drag horizontally to zoom and set both limits, or enter limits directly. Double-click or check Auto contrast to restore automatic contrast and the full histogram. Unchecking Auto contrast freezes the current displayed limits without changing the histogram zoom.
+- **Auto contrast and blur:** Auto recalculates the color range from the displayed image, after Gaussian blur. Blur generally lowers the peak, so enabling Auto after blurring with fixed limits can brighten the image. With unchanged display settings, toggling Auto off and back on leaves both the automatic color range and the full histogram unchanged. The histogram always counts original, unblurred intensities.
 - **Histogram counts:** original pixels (or integrated reflections in spot views) before blur and clipping, including the direct beam even when hidden. A log intensity axis collects exact zeros and extremely small values in the first bin. Switching between pixels and integrated spots resets limits because their intensity units differ.
 - **Gaussian blur:** optional detector-pixel filtering of linear intensities before contrast, with sigma in native pixels along each axis and reflecting boundaries. PNGs use the same filter and limits; hover, curves, tables, CSV and NPZ retain original intensities. Blur adds no physical resolution and does not model dose, gain, noise or saturation.
 
@@ -1505,7 +1532,7 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
 - **Bloch waves:** converge reciprocal and excitation cutoffs.
 - **Multislice:** converge XY sampling, slice thickness, cell size and configuration count.
 - **Memory estimates:** safeguards, not guaranteed peak-RAM limits.
-- **Saved projects:** include the structure, calculation settings, software versions and optional raw results. The Python recipe requires the CrysDiS abTEM backend.
+- **Saved projects:** include the structure, calculation settings, software versions and optional raw results. Use **Export job** and the batch runner to repeat calculations outside the GUI.
 
 ### Reference
 """).classes("intro-text")
@@ -1525,11 +1552,26 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         except Exception as exc:
             ui.notify(str(exc), type="negative")
 
+    def open_project_dialog(self):
+        self.project_upload.props(f"max-file-size={project_import_limit_bytes()}")
+        self.project_upload.reset()
+        self.project_dialog.open()
+
+    def project_upload_rejected(self, _event):
+        limit = self.project_upload.props["max-file-size"] / 1024**2
+        ui.notify(f"Choose a SAED ZIP smaller than the current automatic safety limit ({limit:.0f} MB). "
+                  "Free memory or open the project on a machine with more available RAM.", type="warning")
+
     async def import_project(self, event):
         try:
             if self.job:
                 raise ValueError("Cancel the current job before opening a project.")
-            spec, result = await asyncio.to_thread(backend.read_project, await event.file.read())
+            limit = project_import_limit_bytes()
+            if event.file.size() > limit:
+                raise ValueError(f"Project exceeds the current automatic import limit ({limit / 1024**2:.0f} MB). "
+                                 "Free memory or use a machine with more available RAM.")
+            spec, result = await asyncio.to_thread(backend.read_project, await event.file.read(),
+                                                   max_bytes=limit)
             self.values = asdict(spec)
             self.specimen_preview_mode = None
             self.approved_preview_atoms = 0
@@ -1539,7 +1581,7 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
             self.build_controls()
             self.project_dialog.close()
             if result:
-                self.accept_result(*result)
+                self.accept_result(*result, reset_view=True)
                 self.mark_stale() if asdict(spec) != result[0]["spec"] else None
             else:
                 self.clear_result()
@@ -1592,8 +1634,12 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         for widget in (self.pattern, self.histogram, self.potential, self.curves):
             widget.update_figure(self.plot_data(self.empty_figure()))
         self.contrast_bounds = None
+        self.histogram_bounds = None
         self.auto_contrast.set_value(True)
         self.contrast_note.set_text("")
+        self.view_mode.set_options({"indexed": "Indexed spots", "monochrome": "Single-color spots",
+                                    "pixels": "Detector pixels"},
+                                   value="pixels" if self.values["method"] == "multislice" else "indexed")
         self.frame_slider.set_visibility(False)
         self.frame_label.set_text("")
         self.table_note.set_text("")
@@ -1972,19 +2018,25 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         self.specimen_info.set_text(f"{meta['spec']['source']['name']} | preview not displayed")
         cell = np.asarray(meta["preview"]["cell_nm"])
         self.render_cell_details(meta, meta.get("preview_preflight", meta.get("preflight", {})), cell)
-        count = len(meta["preview"]["positions_nm"])
+        upper_bound = meta["preview"].get("atom_count_upper_bound")
+        count = upper_bound if upper_bound is not None else len(meta["preview"]["positions_nm"])
+        count_label = f"Up to {count:,} atoms/sites (upper bound before thickness cut)" if upper_bound is not None else f"{count:,} atoms/sites"
         with self.root, ui.dialog().props("persistent") as dialog, ui.card().classes("w-[560px] max-w-full"):
             ui.label("Specimen preview").classes("text-lg font-semibold")
-            ui.label(f"{count:,} atoms/sites before display-only boundary copies. "
+            ui.label(f"{count_label}; display-only boundary copies excluded. "
                      "Interactive 3D uses browser and graphics memory; large specimens can slow or disconnect the interface. "
                      "The static preview uses four 2D views and reduces display memory, not calculation memory.")
             if count > LARGE_PREVIEW_ATOMS:
-                ui.label("More than one million sites: static 2D is strongly recommended.").classes("text-warning")
+                warning = "Upper bound exceeds one million sites" if upper_bound is not None else "More than one million sites"
+                ui.label(warning + ": static 2D is strongly recommended.").classes("text-warning")
             with ui.row().classes("w-full justify-end"):
                 ui.button("Skip preview", on_click=self.skip_specimen_preview).props("outline")
                 def show():
                     if self.preview_dialog is dialog and self.preview_meta is meta:
                         with self.root:
+                            if "deferred_specimen_index" in meta:
+                                self.tabs.set_value("specimen")
+                                return self.render_deferred_specimen(meta, "3d", camera=camera)
                             self.render_specimen(meta, allow_large=True, camera=camera)
                             self.tabs.set_value("specimen")
                 async def show_static():
@@ -1999,7 +2051,36 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
 
     def skip_specimen_preview(self):
         self.close_preview_dialog()
+        self.specimen_request += 1
+        self.static_preview_request += 1
         self.specimen_preview_mode = "skip"
+
+    async def render_deferred_specimen(self, meta, mode, *, camera=None, preserve_view=False):
+        # The originating button's dialog is deleted below; use the surviving workspace slot.
+        with self.root:
+            if self.preview_meta is not meta:
+                return
+            source = self.specimen_series_meta
+            if source is None:
+                return
+            self.close_preview_dialog()
+            self.clear_specimen_view()
+            self.specimen_preview_mode = mode
+            request, display_request = self.specimen_request, self.static_preview_request
+            self.specimen_info.set_text("Reconstructing specimen preview...")
+            try:
+                selected = await asyncio.to_thread(backend.specimen_frame_meta, source, meta["deferred_specimen_index"])
+                if (request != self.specimen_request or display_request != self.static_preview_request
+                        or self.preview_meta is not meta or self.specimen_preview_mode != mode):
+                    return
+                if mode == "static":
+                    await self.render_static_specimen(selected)
+                else:
+                    self.approved_preview_atoms = max(self.approved_preview_atoms, meta["preview"].get("atom_count_upper_bound", 0))
+                    self.render_specimen(selected, allow_large=True, camera=camera, preserve_view=preserve_view)
+            except Exception as exc:
+                if request == self.specimen_request and self.preview_meta is meta:
+                    self.specimen_info.set_text(f"Specimen preview failed: {exc}")
 
     async def refresh_static_preview(self, meta, request):
         if self.preview_meta is meta and request == self.static_preview_request:
@@ -2026,6 +2107,9 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                                   self.static_palette(specimen_repeat_preview(meta), source), **options)
 
     async def render_static_specimen(self, meta):
+        if "deferred_specimen_index" in meta:
+            await self.render_deferred_specimen(meta, "static")
+            return
         self.close_preview_dialog()
         self.clear_specimen_view()
         self.preview_meta = meta
@@ -2054,8 +2138,11 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         preview = meta["preview"]
         self.occupancy_note.set_text(meta.get("occupancy_summary", ""))
         if not allow_large:
+            count = preview.get("atom_count_upper_bound")
+            if count is None:
+                count = len(preview["positions_nm"])
             needs_approval = (self.specimen_preview_mode == "3d" and
-                              len(preview["positions_nm"]) > max(LARGE_PREVIEW_ATOMS, self.approved_preview_atoms))
+                              count > max(LARGE_PREVIEW_ATOMS, self.approved_preview_atoms))
             if choose_preview or self.specimen_preview_mode is None or needs_approval:
                 self.choose_specimen_preview(meta, camera)
                 return
@@ -2071,6 +2158,14 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                 else:
                     self.specimen_info.set_text(f"{meta['spec']['source']['name']} | preview not displayed")
                 return
+        if "deferred_specimen_index" in meta:
+            self.specimen_preview_mode = "3d"
+            request = self.specimen_request
+            async def show_deferred():
+                if request == self.specimen_request and self.specimen_preview_mode == "3d":
+                    await self.render_deferred_specimen(meta, "3d", camera=camera, preserve_view=preserve_view)
+            ui.timer(.01, show_deferred, once=True)
+            return
         self.static_preview_request += 1
         self.static_preview_data = None
         self.static_specimen.set_visibility(False)
@@ -2197,6 +2292,9 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                              "and target dimensions under the resource limits; a shortfall need not mean a memory shortage. "
                              "No detector upscaling is applied.")
         counts = meta["preview"].get("element_counts", {})
+        if "atom_count_upper_bound" in meta["preview"]:
+            lines.append(f"Specimen atoms/sites: at most {meta['preview']['atom_count_upper_bound']:,} "
+                         "(upper bound before thickness cut; display-only boundary copies excluded).")
         if counts:
             scope = "reference cell" if meta["method"] == "bloch" else "slab"
             lines.append("Element counts (occupancy-weighted; boundary copies excluded): "
@@ -2211,12 +2309,15 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         self.cell_info.set_text("\n".join(lines))
         self.cell_details.set_visibility(True)
 
-    def accept_result(self, meta, arrays):
+    def accept_result(self, meta, arrays, *, reset_view=False):
         backend.validate_result(meta, arrays)
-        previous_mode = self.view_mode.value if self.result is not None or self.view_mode.value == "monochrome" else None
+        same_method = self.result is not None and self.result[0]["spec"]["method"] == meta["spec"]["method"]
+        previous_mode = (self.view_mode.value if not reset_view and
+                         (same_method or self.result is None and self.view_mode.value == "monochrome") else None)
         self.refreshing = True
         self.result = (meta, arrays)
         self.contrast_bounds = None
+        self.histogram_bounds = None
         self.contrast_kind = None
         self.auto_contrast.set_value(True)
         self.frame = 0
@@ -2224,7 +2325,12 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         self.frame_slider.set_value(0)
         self.frame_slider.set_visibility(len(meta["frames"]) > 1)
         self.configure_specimen_series(meta)
-        self.render_specimen(backend.specimen_frame_meta(meta, 0) if self.specimen_series_meta else meta)
+        selected = meta
+        if self.specimen_series_meta:
+            describe = (backend.specimen_frame_summary if meta.get("compact_preview") or self.specimen_preview_mode == "skip"
+                        else backend.specimen_frame_meta)
+            selected = describe(meta, 0)
+        self.render_specimen(selected)
         modes = {"indexed": "Indexed spots", "monochrome": "Single-color spots",
                  **({"pixels": "Detector pixels"} if "pixels_0" in arrays else {})}
         self.view_mode.set_options(modes, value=previous_mode if previous_mode in modes else
@@ -2282,6 +2388,12 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                 return
             self.specimen_frame_label.set_text(f"Loading specimen frame {index+1}...")
             try:
+                if meta.get("compact_preview") or self.specimen_preview_mode == "skip":
+                    selected = backend.specimen_frame_summary(meta, index)
+                    if self.specimen_preview_mode in {None, "skip"}:
+                        self.render_specimen(selected)
+                        self.update_specimen_frame_label()
+                        return
                 camera = None
                 if self.specimen_fit_points is not None:
                     camera = await ui.run_javascript(f"""
@@ -2290,6 +2402,18 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                         return {{position: scene.camera.position.toArray(), up: scene.camera.up.toArray(),
                                  target: scene.controls.target.toArray()}};
                     """)
+                if request != self.specimen_request:
+                    return
+                if meta.get("compact_preview"):
+                    self.preview_meta = selected
+                    # Reuse the consent/size check before expanding a larger frame.
+                    count = selected["preview"].get("atom_count_upper_bound", 0)
+                    if self.specimen_preview_mode == "3d" and count > max(LARGE_PREVIEW_ATOMS, self.approved_preview_atoms):
+                        self.render_specimen(selected, camera=camera)
+                    else:
+                        await self.render_deferred_specimen(selected, self.specimen_preview_mode, camera=camera)
+                    self.update_specimen_frame_label()
+                    return
                 selected = await asyncio.to_thread(backend.specimen_frame_meta, meta, index)
                 if request != self.specimen_request:
                     return
@@ -2346,6 +2470,7 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
 
     def reset_contrast(self):
         self.contrast_bounds = None
+        self.histogram_bounds = None
         self.auto_contrast.set_value(True)
         self.render_result()
 
@@ -2354,9 +2479,14 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
             return
         if event.value:
             self.contrast_bounds = None
+            self.histogram_bounds = None
             self.render_result()
-        else:
-            self.commit_contrast(self.contrast_min.value, self.contrast_max.value)
+        elif self.result and self.presented_contrast_values is not None:
+            detector = self.view_mode.value == "pixels" and f"pixels_{self.frame}" in self.result[1]
+            divisor, _, _ = self.display_normalization(detector)
+            # Freeze the rendered range, including automatic zero/floor-only ranges.
+            self.contrast_bounds = tuple(value * divisor for value in self.presented_contrast_values)
+            self.render_result()
 
     def contrast_limits(self, divisor):
         if self.auto_contrast.value or self.contrast_bounds is None:
@@ -2377,6 +2507,7 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         detector = self.view_mode.value == "pixels" and f"pixels_{self.frame}" in self.result[1]
         divisor, _, _ = self.display_normalization(detector)
         self.contrast_bounds = (low * divisor, high * divisor)
+        self.histogram_bounds = self.contrast_bounds
         self.updating_contrast = True
         self.auto_contrast.set_value(False)
         self.updating_contrast = False
@@ -2402,26 +2533,26 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                 limits = np.asarray(zoom, dtype=float)
                 if limits.shape != (2,) or not np.isfinite(limits).all():
                     return
+                current_range = self.histogram.figure.get("layout", {}).get("xaxis", {}).get("range")
+                if current_range is not None and np.allclose(limits, current_range, rtol=1e-12, atol=0):
+                    return  # An echoed layout is not a new user zoom/contrast selection.
                 if self.hist_log_x.value:
                     limits = 10. ** np.clip(limits, -300, 300)
                 limits = np.maximum(limits, 0.)
-                if not np.allclose(limits, [self.contrast_min.value, self.contrast_max.value], rtol=1e-6, atol=0):
-                    self.commit_contrast(*limits)
+                self.commit_contrast(*limits)
             except (TypeError, ValueError):
                 return
             return
 
-    def render_histogram(self, raw, divisor, label, detector):
+    def render_histogram(self, raw, limits, label, detector):
         centers, widths, counts, domain = intensity_histogram(raw, self.hist_log_x.value)
-        limits = self.contrast_limits(divisor)
-        if limits is None:
-            limits = [0., max(float(np.max(raw, initial=0.)), float(self.floor.value or 1e-8))]
         self.updating_contrast = True
         try:
             self.presented_contrast_values = tuple(float(v) for v in limits)
             self.contrast_min.set_value(self.presented_contrast_values[0])
             self.contrast_max.set_value(self.presented_contrast_values[1])
-            extent = list(domain) if self.auto_contrast.value else [float(limits[0]), float(limits[1])]
+            divisor, _, _ = self.display_normalization(detector)
+            extent = list(domain) if self.histogram_bounds is None else [v / divisor for v in self.histogram_bounds]
             if self.hist_log_x.value:
                 extent[0] = max(extent[0], min(domain[0], extent[1] / 10))
             ticks = intensity_ticks(*extent, logarithmic=self.hist_log_x.value)
@@ -2462,6 +2593,7 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         self.blur_sigma.set_enabled(detector and self.blur.value)
         if self.contrast_kind is not None and self.contrast_kind != detector:
             self.contrast_bounds = None  # Pixel and integrated reflection units differ.
+            self.histogram_bounds = None
             self.updating_contrast = True
             self.auto_contrast.set_value(True)
             self.updating_contrast = False
@@ -2478,7 +2610,8 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
             qx, qy = arrays[f"qx_{i}"], arrays[f"qy_{i}"]
             displayed = detector_display(raw, qx, qy, self.blur_sigma.value or 1. if self.blur.value else 0., self.central.value)
             z = display_values(displayed, self.scale.value, floor)
-            lower, upper = contrast_domain(displayed, self.scale.value, floor, limits)
+            active_limits = contrast_domain(displayed, "linear", floor, limits)
+            lower, upper = contrast_domain(displayed, self.scale.value, floor, active_limits)
             fig.add_trace(go.Heatmap(x=qx.tolist(), y=qy.tolist(), z=z.T.tolist(),
                           customdata=[[format_intensity(v) for v in row] for row in raw.T],
                           zmin=lower, zmax=upper, zsmooth="best" if self.blur.value else False,
@@ -2498,10 +2631,13 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
             custom = [[label, format_intensity(v)] for label, v in zip(labels, vals)]
             if monochrome:
                 color, brightness, sizes = self.single_color_style(vals, divisor)
+                peak = float(arrays["intensities"][i].max(initial=0.)) / divisor
+                active_limits = limits if limits is not None else (0., peak if peak > 0 else floor)
                 marker = dict(size=sizes.tolist(), color=color, opacity=brightness.tolist(), line=dict(width=0))
                 fig.update_layout(plot_bgcolor="#000000", xaxis_showgrid=False, yaxis_showgrid=False)
             else:
-                lower, upper = contrast_domain(vals, self.scale.value, floor, limits)
+                active_limits = contrast_domain(vals, "linear", floor, limits)
+                lower, upper = contrast_domain(vals, self.scale.value, floor, active_limits)
                 marker = dict(size=10, color=display_values(vals, self.scale.value, floor).tolist(), colorscale=colorscale,
                               cmin=lower, cmax=upper, showscale=True, colorbar=dict(title=colorbar_title, **intensity_ticks(lower, upper)))
             fig.add_trace(go.Scatter(x=pos[:,0].tolist(), y=pos[:,1].tolist(), mode="markers+text" if self.labels.value else "markers",
@@ -2510,7 +2646,7 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                           hovertemplate="%{customdata[0]}<br>" + intensity_label + ": %{customdata[1]}<br>qx: %{x:.5g} nm^-1<br>qy: %{y:.5g} nm^-1<extra></extra>"))
         fig.update_layout(xaxis=dict(title="qx (1/nm)", zeroline=False), yaxis=dict(title="qy (1/nm)", scaleanchor="x", scaleratio=1, zeroline=False))
         self.pattern.update_figure(self.plot_data(fig))
-        self.render_histogram(raw, divisor, intensity_label, detector)
+        self.render_histogram(raw, active_limits, intensity_label, detector)
         frame = meta["frames"][i]
         settings = meta["spec"]
         frame_text = f"Frame {i+1}/{len(meta['frames'])} | thickness {frame['thickness_nm']:.6g} nm | rotation {frame['angle_deg']:.6g} deg"
@@ -2550,8 +2686,12 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         limits = self.contrast_limits(divisor)
         if limits is not None:
             floor = max(float(self.floor.value or 1e-8), 1e-16)
-            lower, upper = contrast_domain(values, self.scale.value, floor, limits)
-            brightness = np.clip((display_values(values, self.scale.value, floor) - lower) / (upper - lower), 0., 1.)
+            if limits[0] == 0:
+                # Match Auto's ratio-before-sqrt and its logarithmic floor fallback.
+                brightness, _ = single_color_spot_style(values, limits[1], 0., self.scale.value, floor)
+            else:
+                lower, upper = contrast_domain(values, self.scale.value, floor, limits)
+                brightness = np.clip((display_values(values, self.scale.value, floor) - lower) / (upper - lower), 0., 1.)
         return color, brightness, sizes
 
     def render_curves(self):
@@ -2630,6 +2770,22 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
             await self.deliver(data, self.safe_name(spec.source["name"]) + ".saed.zip")
         except Exception as exc:
             ui.notify(str(exc), type="negative")
+
+    def open_job_export(self):
+        self.job_export_name.set_value("_".join((self.values["source"].get("name", "saed"),
+                                                str(self.values["method"]), str(self.values["experiment"]))))
+        self.job_export_dialog.open()
+
+    async def export_job(self):
+        try:
+            spec = self.spec()
+            name = str(self.job_export_name.value or "").strip()
+            if not name or len(name) > 500:
+                raise ValueError("Enter a job name with 1 to 500 characters.")
+            await self.deliver(backend.job_bytes(spec, name), self.safe_name(name) + ".saed-job.json")
+            self.job_export_dialog.close()
+        except Exception as exc:
+            ui.notify(f"Cannot export job: {exc}", type="negative")
 
     def check_export_cancelled(self):
         if self.export_cancelled:
@@ -2775,8 +2931,6 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                 data, suffix = out.getvalue(), ".npz"
             elif kind == "project":
                 data, suffix = await asyncio.to_thread(backend.project_bytes, spec, self.result), ".saed.zip"
-            elif kind == "python":
-                data, suffix = backend.reproducible_script(spec), ".py"
             else:
                 raise ValueError("Unknown export format.")
             self.check_export_cancelled()
