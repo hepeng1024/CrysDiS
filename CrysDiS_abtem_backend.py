@@ -26,7 +26,7 @@ import numpy as np
 PROJECT_FORMAT = "crysdis-saed"
 JOB_FORMAT = "crysdis-saed-job"
 MAX_PROJECT_BYTES = 256 * 1024 * 1024
-MAX_ATOMS = 10_000_000
+MAX_ATOMS = 100_000_000
 MAX_FRAMES = 101
 MAX_WORKERS = 16
 MAX_MEMORY_MB = 10240
@@ -279,6 +279,107 @@ def multislice_memory_bytes(spec, grid, detector_grid, resources=None):
     return working, working + 2 * output
 
 
+def square_pixel_score(lx, ly, dx, dy, target):
+    return 4 * np.log(lx / ly)**2 + np.log(dx / target)**2 + np.log(dy / target)**2
+
+
+def square_pixel_diagnosis(spec, lengths, atoms_per_repeat, nz, resources=None):
+    """Estimate a target-oriented alternative without allocating atoms or FFT arrays."""
+    resources = compute_resources(spec, resources)
+    xy = np.asarray(lengths[:2], dtype=float)
+    target = spec.detector_grid_target
+    qmax = spec.max_angle_mrad / (1000 * beam_sampling_info(spec.voltage_kv)["wavelength_angstrom"])
+    initial = np.clip(np.rint((target - 1) / (2 * qmax * xy)), 1, MAX_AUTO_REPEATS).astype(int)
+    extent = xy * initial
+    shape = detector_grid_shape(extent, spec.max_angle_mrad, spec.voltage_kv)
+    initial_score = float(square_pixel_score(*extent, *shape, target))
+    # Each squared log-size term bounds the search: a better score cannot have
+    # either detector dimension above target * exp(sqrt(initial_score)).
+    upper = target * math.exp(min(math.sqrt(initial_score), 50.))
+    maximum = np.clip(np.ceil((upper - 1) / (2 * qmax * xy)) + 1, 1, MAX_AUTO_REPEATS).astype(int)
+    ys = np.arange(1, maximum[1] + 1)
+    ly = xy[1] * ys
+    dy = 2 * np.ceil(qmax * ly).astype(int) + 1
+    best = None
+    for x in range(1, int(maximum[0]) + 1):
+        lx = xy[0] * x
+        dx = 2 * math.ceil(qmax * lx) + 1
+        scores = square_pixel_score(lx, ly, dx, dy, target)
+        index = int(np.argmin(scores))
+        y = int(ys[index])
+        candidate = (float(scores[index]), x * y, x, y)
+        if best is None or candidate < best:
+            best = candidate
+    repeats = best[2:]
+    extent = xy * repeats
+    shape = detector_grid_shape(extent, spec.max_angle_mrad, spec.voltage_kv)
+    grid = np.ceil(extent / spec.sampling_angstrom).astype(int)
+    atoms = int(atoms_per_repeat) * int(nz) * math.prod(repeats)
+    working, total = multislice_memory_bytes(spec, grid, shape, resources)
+    one_worker, one_total = multislice_memory_bytes(spec, grid, shape, RuntimeResources(1, resources.memory_mb))
+    exceeded = []
+    if atoms > MAX_ATOMS:
+        exceeded.append("Atom cap")
+    if max(grid) > spec.max_grid_points:
+        exceeded.append("FFT grid edge limit")
+    if total > resources.memory_bytes:
+        exceeded.append("Memory budget")
+    return dict(repeat_xy=list(repeats), detector_grid=shape.tolist(), grid=grid.tolist(),
+        atom_count_upper_bound=atoms, atom_limit=MAX_ATOMS, grid_limit=spec.max_grid_points,
+        grid_maximum=MAX_MULTISLICE_GRID, repeat_limit=MAX_AUTO_REPEATS,
+        target_reached=bool(np.max(abs(shape / target - 1)) <= .05),
+        workers=resources.workers, memory_budget_mb=resources.memory_mb,
+        estimated_memory_mb=total / 1024**2, one_worker_memory_mb=one_total / 1024**2,
+        workers_within_budget=(None if resources.memory_mb is None else
+                              max(0, math.floor((resources.memory_bytes - (total - working)) / one_worker))),
+        limits_exceeded=exceeded)
+
+
+def square_pixel_diagnosis_text(search):
+    diagnostic = search.get("diagnosis")
+    if not diagnostic:
+        return ""
+    d = diagnostic
+    nx, ny = d["detector_grid"]
+    rx, ry = d["repeat_xy"]
+    gx, gy = d["grid"]
+    budget = "unlimited" if d["memory_budget_mb"] is None else f"{d['memory_budget_mb']:,} MB"
+    lines = [f"Square-pixel search diagnosis: target {search['target']} x {search['target']}; "
+             f"selected {search['detector_grid'][0]} x {search['detector_grid'][1]}.",
+             f"Target-oriented candidate: Repeat X = {rx}, Repeat Y = {ry}; detector image {nx} x {ny} "
+             "at the selected semi-angle. Same square-pixel/size scoring, ignoring atom, FFT and memory budgets.",
+             f"Atoms before thickness cut: {d['atom_count_upper_bound']:,}; cap: {d['atom_limit']:,}.",
+             f"Required real-space FFT grid: {gx} x {gy}; current edge limit: {d['grid_limit']:,} "
+             f"(maximum configurable: {d['grid_maximum']:,}).",
+             f"Estimated FFT workspace + detector buffers: {d['estimated_memory_mb']:,.1f} MB with "
+             f"{d['workers']} CPU worker(s); budget: {budget}. With one worker: {d['one_worker_memory_mb']:,.1f} MB."]
+    if d["limits_exceeded"]:
+        lines.append("Limits exceeded by this candidate: " + ", ".join(d["limits_exceeded"]) + ".")
+        if "FFT grid edge limit" in d["limits_exceeded"]:
+            lines.append(f"The FFT grid edge limit would need to be at least {max(gx, gy):,}. "
+                         "Coarser XY sampling also reduces FFT size, but must remain converged and alias-free.")
+        if "Atom cap" in d["limits_exceeded"]:
+            lines.append("The atom cap is an application safeguard, not a Memory budget control. "
+                         "Reducing thickness reduces atoms but changes the experiment.")
+        if "Memory budget" in d["limits_exceeded"]:
+            workers = d["workers_within_budget"]
+            lines.append((f"At most {workers} worker(s) fit this workspace estimate within the current budget. "
+                          if workers else "Even one worker exceeds the current memory budget. ")
+                         + "Raise Memory budget only if the machine has enough free RAM; other exceeded limits still apply.")
+    else:
+        lines.append("This candidate exceeds none of the current resource limits. The shortfall reflects "
+                     "integer-cell tiling and the balance between square pixels and target dimensions.")
+    if max(gx, gy) > d["grid_maximum"]:
+        lines.append("This candidate also exceeds the application's maximum configurable FFT grid edge.")
+    if not d["target_reached"]:
+        lines.append(f"Even the target-oriented candidate is not within 5% in both dimensions; "
+                     f"whole-cell tiling and the {d['repeat_limit']:,}-repeat search bound still apply.")
+    lines.append("Estimates are not total process RAM: atom arrays, potential storage, Python and browser overhead "
+                 f"are additional. Coordinates alone require about {d['atom_count_upper_bound'] * 24 / 1024**3:.2f} GiB. "
+                 "The alternative slab was not allocated; no settings were changed.")
+    return "\n".join(lines)
+
+
 def square_pixel_repeats(spec, lengths, atoms_per_repeat, nz, resources=None):
     """Search physical tiling, without interpolating intensities or straining a cell."""
     xy = np.asarray(lengths[:2], dtype=float)
@@ -313,8 +414,7 @@ def square_pixel_repeats(spec, lengths, atoms_per_repeat, nz, resources=None):
         allowed = ((atoms_per_repeat * nz * x * ys <= MAX_ATOMS) &
                    (memory <= resources.memory_bytes) & (dy <= gy) & (dx <= gx))
         # Favor equal reciprocal steps as well as the requested number of samples.
-        score = (4 * np.log(lx / ly)**2 + np.log(dx / spec.detector_grid_target)**2
-                 + np.log(dy / spec.detector_grid_target)**2)
+        score = square_pixel_score(lx, ly, dx, dy, spec.detector_grid_target)
         score[~allowed] = np.inf
         index = int(np.argmin(score))
         candidate = (float(score[index]), x * int(ys[index]), x, int(ys[index]))
@@ -326,10 +426,13 @@ def square_pixel_repeats(spec, lengths, atoms_per_repeat, nz, resources=None):
     repeats = best[2:]
     extent = xy * repeats
     shape = detector_grid_shape(extent, spec.max_angle_mrad, spec.voltage_kv)
-    return repeats, dict(target=spec.detector_grid_target, detector_grid=shape.tolist(),
+    search = dict(target=spec.detector_grid_target, detector_grid=shape.tolist(),
         reciprocal_step_inv_nm=(10 / extent).tolist(),
         pixel_aspect_ratio=float(max(extent) / min(extent)),
         target_reached=bool(np.max(abs(shape / spec.detector_grid_target - 1)) <= .05))
+    if not search["target_reached"]:
+        search["diagnosis"] = square_pixel_diagnosis(spec, lengths, atoms_per_repeat, nz, resources)
+    return repeats, search
 
 
 def prepare_multislice(spec: SimulationSpec, atoms, *, include_geometry=False, resources=None):
@@ -492,10 +595,14 @@ def specimen_frame_summary(meta, index):
         cell = np.asarray(preview["cell_nm"], dtype=float).copy()
         nz = max(1, math.ceil((frame["thickness_nm"] - 1e-8) / cell[2, 2]))
         count = len(preview["symbols"]) * math.prod(geometry["repeat_xy"]) * nz
+        # Count retained sites from the repeat alone, including a partial exit layer.
+        z = np.asarray(preview["positions_nm"], dtype=float)[:, 2]
+        layers = np.clip(np.ceil((frame["thickness_nm"] - 1e-8 - z) / cell[2, 2]), 0, nz)
+        retained = int(layers.sum()) * math.prod(geometry["repeat_xy"])
         cell[0] *= geometry["repeat_xy"][0]
         cell[1] *= geometry["repeat_xy"][1]
         cell[2, 2] = frame["thickness_nm"]
-        preview = dict(cell_nm=cell.tolist(), atom_count_upper_bound=count)
+        preview = dict(cell_nm=cell.tolist(), atom_count_upper_bound=count, atom_count=retained)
         details["slab_cell_nm"] = preview["cell_nm"]
         full_thickness = geometry["preflight"]["slab_cell_nm"][2][2]
         details["slices"] = round(frame["thickness_nm"] / full_thickness * geometry["preflight"]["slices"])
@@ -659,8 +766,12 @@ def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=Fal
                     meta["warnings"].append(message + " Target not reached within 5% in both dimensions. "
                         "The search balances square pixels and target dimensions using integer Repeat X/Y, "
                         "subject to atom, FFT grid and memory limits. This is not necessarily a memory shortage. "
+                        "Please see Job log for detailed diagnosis. "
                         "These dimensions are for the selected detector semi-angle, not the maximum allowed angle. "
                         "No image upscaling was used. Review Prepared cell for the chosen tiling and resource estimates.")
+                    diagnosis = f"Orientation {angle_index + 1} ({angle:g} deg)\n" + square_pixel_diagnosis_text(search)
+                    meta.setdefault("search_diagnostics", []).append(diagnosis)
+                    report(diagnosis, angle_index / len(angles))
             if angle_index == 0:
                 meta["preview"] = repeat_preview if compact_preview else preview_atoms(slab, spec.source)
                 meta["preview_repeat"] = repeat_preview
@@ -989,6 +1100,8 @@ def worker_main(folder: str | Path) -> None:
     folder = Path(folder)
     def report(stage, progress=0.):
         write_json(folder / "status.json", {"state": "running", "stage": stage, "progress": float(progress)})
+        if "Square-pixel search diagnosis:" in stage:
+            print(stage, flush=True)
     try:
         request = json.loads((folder / "request.json").read_text())
         report("Loading abTEM")

@@ -850,12 +850,25 @@ def specimen_repeat_preview(meta):
     return result
 
 
+def static_specimen_is_schematic(meta):
+    preview = meta["preview"]
+    count = preview.get("atom_count", preview.get("atom_count_upper_bound", len(preview.get("positions_nm", []))))
+    return meta["method"] == "multislice" and count > LARGE_PREVIEW_ATOMS
+
+
+def static_specimen_frame_meta(meta, index):
+    """Keep large static views compact; small views still show every site."""
+    summary = backend.specimen_frame_summary(meta, index)
+    return summary if static_specimen_is_schematic(summary) else backend.specimen_frame_meta(meta, index)
+
+
 def static_specimen_png(meta, colors, repeat_colors, *, background="#000000", transparent=False,
                         hide_axes=False, size=1200):
-    """Bounded-resolution projection: every site contributes, no 3D browser payload.
+    """Bounded-resolution projection or large-slab schematic, without 3D objects.
 
     Depth is reduced per output pixel in chunks; coincident projected atoms do
-    not need separate drawing primitives. The numerical specimen is untouched.
+    not need separate drawing primitives. Above one million sites, only the
+    repeat cell is projected inside the full slab outline. Simulation is untouched.
     """
     from PIL import Image, ImageColor, ImageDraw, ImageFont
     from matplotlib.font_manager import findfont
@@ -863,34 +876,83 @@ def static_specimen_png(meta, colors, repeat_colors, *, background="#000000", tr
     height = round(size * .84)
     bg = ImageColor.getrgb(background)
     canvas = Image.new("RGBA", (size, height), (*bg, 0 if transparent else 255))
-    text_color = "#111111" if sum(bg) > 400 else "#F3F4F6"
+    channels = np.asarray(bg, dtype=float) / 255
+    luminance = np.where(channels <= .04045, channels / 12.92, ((channels + .055) / 1.055) ** 2.4)
+    text_color = "#000000" if np.dot(luminance, [.2126, .7152, .0722]) > .179 else "#FFFFFF"
     font = ImageFont.truetype(findfont("DejaVu Sans"), max(12, size // 80))
+    padding = max(8, round(size / 100))
     preview, repeat = meta["preview"], specimen_repeat_preview(meta)
-    panels = ((preview, colors, (0, 1), "Beam view: full specimen", specimen_periodic_axes(meta)),
-              (preview, colors, (1, 2), "Side view: full specimen", specimen_periodic_axes(meta)),
+    schematic = static_specimen_is_schematic(meta)
+    schematic_font = findfont("DejaVu Sans:weight=bold") if schematic else None
+    if schematic and repeat is None:
+        raise ValueError("Repeating cell unavailable; Prepare again for the schematic preview.")
+    full_model, full_colors = (repeat, repeat_colors) if schematic else (preview, colors)
+    full_axes = (True, True, True) if schematic else specimen_periodic_axes(meta)
+    description = "specimen schematic" if schematic else "full specimen"
+    panels = ((full_model, full_colors, (0, 1), f"Beam view: {description}", full_axes),
+              (full_model, full_colors, (1, 2), f"Side view: {description}", full_axes),
               (repeat, repeat_colors, (0, 1), "Beam view: one repeating cell", (True, True, True)),
               (repeat, repeat_colors, (1, 2), "Side view: one repeating cell", (True, True, True)))
     for number, (model, palette, axes, title, periodic) in enumerate(panels):
         w, h = size // 2, height // 2
         tile = Image.new("RGBA", (w, h), (*bg, 0 if transparent else 255))
         draw = ImageDraw.Draw(tile)
-        draw.text((12, 10), title, font=font, fill=text_color)
+        draw.text((padding, padding), title, font=font, fill=text_color, anchor="lt")
         if model is None:
-            draw.text((12, 45), "Repeat cell unavailable; Prepare again.", font=font, fill=text_color)
+            draw.text((padding, padding * 3 + font.size), "Repeat cell unavailable; Prepare again.",
+                      font=font, fill=text_color, anchor="lt")
             canvas.paste(tile, (number % 2 * w, number // 2 * h))
             continue
+        schematic_view = schematic and number < 2
         cell = np.asarray(model["cell_nm"], dtype=float)
-        vertices = np.asarray(list(product((0, 1), repeat=3))) @ cell
+        frame_cell = np.asarray(preview["cell_nm"], dtype=float) if schematic_view else cell
+        vertices = np.asarray(list(product((0, 1), repeat=3))) @ frame_cell
         xy = vertices[:, axes]
         low, high = xy.min(0), xy.max(0)
-        scale = min((w - 40) / (high[0] - low[0] + .09), (h - 100) / (high[1] - low[1] + .09))
-        offset = np.array([w / 2, (h - 15) / 2]) - (low + high) / 2 * [scale, -scale]
+        names = "XYZ"
+        dimensions = f"{names[axes[0]]}: {high[0]-low[0]:.4g} nm    {names[axes[1]]}: {high[1]-low[1]:.4g} nm"
+        captions = [dimensions]
+        shift_to_corner = np.zeros(3)
+        if schematic_view:
+            details = meta.get("preview_preflight", meta.get("preflight", {}))
+            repeats = details.get("repeat_xy")
+            if repeats is None:
+                repeats = np.rint(np.linalg.norm(frame_cell[:2], axis=1) / np.linalg.norm(cell[:2], axis=1)).astype(int)
+            # Schematic spacing keeps the representative repeat legible; captions
+            # retain physical dimensions, not these compressed drawing dimensions.
+            drawing_cell = frame_cell.copy()
+            if number == 0:
+                drawing_cell[0] = cell[0] * max(2, min(repeats[0], 4))
+                drawing_cell[1] = cell[1] * 2
+            else:
+                drawing_cell[1] = cell[1]
+                drawing_cell[2, 2] = max(3 * cell[2, 2], min(frame_cell[2, 2], max(12 * cell[2, 2], 3 * cell[1, 1])))
+            xy = (np.asarray(list(product((0, 1), repeat=3))) @ drawing_cell)[:, axes]
+            low, high = xy.min(0), xy.max(0)
+            # Place one periodic repeat at the upper-left of the slab outline.
+            shift_to_corner[axes[1]] = max(0., high[1] - cell[axes[1], axes[1]])
+        # Reserve text bands using rendered font bounds at every export resolution.
+        plot_top = 2 * padding + draw.textbbox((0, 0), title, font=font, anchor="lt")[3]
+        plot_bottom = h - padding
+        if not hide_axes:
+            plot_bottom -= padding + sum(draw.textbbox((0, 0), text, font=font, anchor="lt")[3]
+                                         for text in captions) + (len(captions) - 1) * padding
+        scale = min((w - 4 * padding) / (high[0] - low[0] + .09),
+                    (plot_bottom - plot_top) / (high[1] - low[1] + .09))
+        offset = np.array([w / 2, (plot_top + plot_bottom) / 2]) - (low + high) / 2 * [scale, -scale]
         projected = xy * [scale, -scale] + offset
         bits = list(product((0, 1), repeat=3))
         for i, a in enumerate(bits):
             for j, b in enumerate(bits):
                 if j > i and sum(x != y for x, y in zip(a, b)) == 1:
                     draw.line([tuple(projected[i]), tuple(projected[j])], fill="#91A4B3", width=max(1, size // 1200))
+        if schematic_view:
+            repeat_xy = (np.asarray(bits) @ cell + shift_to_corner)[:, axes]
+            repeat_xy = np.clip(repeat_xy, low, high) * [scale, -scale] + offset
+            for i, a in enumerate(bits):
+                for j, b in enumerate(bits):
+                    if j > i and sum(x != y for x, y in zip(a, b)) == 1:
+                        draw.line([tuple(repeat_xy[i]), tuple(repeat_xy[j])], fill="#91A4B3", width=max(1, size // 1200))
         rgba = np.array(tile)
         depth = np.full(w * h, -np.inf)
         style = np.zeros(w * h, dtype=int)
@@ -901,6 +963,10 @@ def static_specimen_png(meta, colors, repeat_colors, *, background="#000000", tr
         rgb = np.asarray([ImageColor.getrgb(color) for color, _ in styles], dtype=np.uint8).reshape(-1, 3)
 
         def project(points, ids):
+            if schematic_view:
+                points = points + shift_to_corner
+                inside = ((points[:, axes] >= low - 1e-8) & (points[:, axes] <= high + 1e-8)).all(axis=1)
+                points, ids = points[inside], ids[inside]
             pixels = np.rint(points[:, axes] * [scale, -scale] + offset).astype(int)
             valid = (pixels[:, 0] >= 0) & (pixels[:, 0] < w) & (pixels[:, 1] >= 0) & (pixels[:, 1] < h)
             indices = pixels[valid, 1] * w + pixels[valid, 0]
@@ -951,9 +1017,47 @@ def static_specimen_png(meta, colors, repeat_colors, *, background="#000000", tr
         tile = Image.fromarray(rgba)
         if not hide_axes:
             draw = ImageDraw.Draw(tile)
-            names = "XYZ"
-            draw.text((12, h - 26), f"{names[axes[0]]}: {high[0]-low[0]:.4g} nm    {names[axes[1]]}: {high[1]-low[1]:.4g} nm",
-                      font=font, fill=text_color)
+            if schematic_view:
+                def inset_label(text, bounds, *, left=False):
+                    x0, y0, x1, y1 = bounds
+                    available_width, available_height = max(1., x1 - x0), max(1., y1 - y0)
+                    font_size = max(16, size // 50)
+                    while True:
+                        label_font = ImageFont.truetype(schematic_font, font_size)
+                        spacing = max(1, font_size // 6)
+                        box = draw.multiline_textbbox((0, 0), text, font=label_font, spacing=spacing, align="center")
+                        width, height = box[2] - box[0], box[3] - box[1]
+                        if font_size == 1 or width <= available_width and height <= available_height:
+                            break
+                        font_size = max(1, min(font_size - 1, int(font_size * min(available_width / width, available_height / height))))
+                    x = x0 if left else x0 + (available_width - width) / 2
+                    draw.multiline_text((x - box[0], y0 - box[1]), text, font=label_font,
+                                        fill=text_color, spacing=spacing, align="center")
+
+                frame_low, frame_high = projected.min(0), projected.max(0)
+                repeat_low, repeat_high = repeat_xy.min(0), repeat_xy.max(0)
+                gap = max(padding, 2 * radius)
+                if number == 0:
+                    inset_label(f"\u00d7 {repeats[0]}",
+                                (repeat_high[0] + gap, repeat_low[1] + (repeat_high[1] - repeat_low[1]) / 4,
+                                 frame_high[0] - padding, repeat_high[1] - padding), left=True)
+                    inset_label(f"\u00d7\n{repeats[1]}",
+                                (repeat_low[0] + padding, repeat_high[1] + gap,
+                                 repeat_high[0] - padding, frame_high[1] - padding))
+                else:
+                    center = (frame_low[0] + frame_high[0]) / 2
+                    dot_radius = max(1, size / 600)
+                    top = repeat_high[1] + gap
+                    for i in range(3):
+                        y = top + dot_radius * (1 + 3 * i)
+                        draw.ellipse((center - dot_radius, y - dot_radius, center + dot_radius, y + dot_radius), fill=text_color)
+                    inset_label(f"{np.linalg.norm(frame_cell[2]):.6g} nm",
+                                (frame_low[0] + padding, top + 10 * dot_radius,
+                                 frame_high[0] - padding, frame_high[1] - padding))
+            bottom = h - padding
+            for text in reversed(captions):
+                draw.text((padding, bottom), text, font=font, fill=text_color, anchor="lb")
+                bottom = draw.textbbox((padding, bottom), text, font=font, anchor="lb")[1] - padding
         canvas.paste(tile, (number % 2 * w, number // 2 * h))
     output = io.BytesIO()
     canvas.save(output, format="PNG")
@@ -1108,7 +1212,7 @@ class DynamicalWorkspace:
                                     button.tooltip(f"Rotate only the specimen view about simulation Cartesian {axis.upper()}, then fit it to view. Diffraction inputs/results are unchanged.")
                                     button.disable()
                                     self.view_buttons.append(button)
-                            self.specimen_info = ui.label(self.values["source"]["name"]).classes("text-sm mb-2")
+                            self.specimen_info = ui.label(self.values["source"]["name"]).classes("text-sm mb-2 saed-frame-summary")
                             self.show_preview_button = ui.button("Choose preview", icon="view_in_ar",
                                 on_click=lambda: self.render_specimen(self.preview_meta, choose_preview=True) if self.preview_meta else None).props("outline dense")
                             self.show_preview_button.set_visibility(False)
@@ -1195,6 +1299,8 @@ class DynamicalWorkspace:
                             self.table_note = ui.label("").classes("text-sm")
                     with ui.expansion("Job log", icon="terminal").classes("w-full") as self.job_log:
                         self.job_message = ui.label("").classes("saed-status w-full")
+                        self.search_diagnosis = ui.label("").classes("text-sm whitespace-pre-wrap w-full")
+                        self.search_diagnosis.set_visibility(False)
                         with ui.expansion("Technical details", icon="code").classes("w-full") as self.log_details:
                             self.log_text = ui.textarea(value="").props("readonly outlined rows=10").classes("w-full")
             self.build_dialogs()
@@ -1398,6 +1504,7 @@ class DynamicalWorkspace:
                         ui.label("Diffraction & Potential").classes("text-sm whitespace-nowrap")
                         ui.element("div").classes("grow").style("border-top: 1px dashed currentColor")
                     self.export_hide_labels = ui.checkbox("Hide all labels", value=False)
+                    self.export_dark_theme = ui.checkbox("Use dark theme", value=False)
                 with ui.column().classes("w-full gap-3") as self.export_specimen_options:
                     with ui.row().classes("w-full items-center no-wrap gap-3 text-primary"):
                         ui.label("Specimen").classes("text-sm whitespace-nowrap")
@@ -1508,6 +1615,7 @@ Calculate dynamical electron diffraction using abTEM. Both methods include repea
 ### Specimen previews
 - Choose **Static 2D**, **Interactive 3D**, or **Skip preview** before atoms are sent to the browser. This choice is retained between Prepare, Run and series frames until a new project is opened or **Choose preview** changes it.
 - The four static projections show full-specimen beam/side views and prepared-repeat beam/side views. They preserve visible projected columns and display-only boundary copies without changing simulation atoms. Static PNG and series exports retain this four-view layout.
+- Above one million atoms/sites, the two full-specimen views become schematics: one repeating cell at the upper-left inside the slab outline. Inside the beam schematic, multipliers show the actual Repeat X beside the cell and Repeat Y below it; inside the side schematic, a dotted continuation leads to the actual thickness in nm. Text is white on dark backgrounds and black on light backgrounds. Schematic spacing is not to scale, keeping the representative cell readable. The two enlarged repeat-cell views stay unchanged. This avoids expanding a compact saved specimen just to display it; simulation memory is unchanged.
 - Static previews reduce browser/GPU and scene-building memory, not calculation or stored numerical-data memory. Very large calculations can still exceed RAM. A larger 3D specimen above one million sites asks for approval again if it exceeds the previously approved size.
 - View shortcuts and Cartesian rotation buttons change only the preview camera, not the simulated specimen orientation or diffraction results. Older results lacking a complete repeat cell need Prepare again for the four static views.
 
@@ -1560,6 +1668,7 @@ Here V is voltage in volts (kV times 1000), h is Planck's constant, `m_e` is ele
 ### Multislice sampling and angular limits
 Let delta be the requested XY sampling in angstroms:
 
+- **FFT grid:** the transverse calculation mesh before detector cropping. For specimen widths Lx and Ly in angstroms, `Nx = ceil(Lx / delta)` and `Ny = ceil(Ly / delta)`. The Fourier transform has the same dimensions; antialias filtering and the chosen detector semi-angle reduce the usable output region. This is not the cropped detector image size.
 - **Kmax**, the circular antialias cutoff: `Kmax = 1 / (3 delta)` in 1/angstrom, or `10 / (3 delta)` in 1/nm. This is not the detector pixel count or the Bloch beam cutoff.
 - **Circular angular radius:** `alpha_circle = 1000 lambda / (3 delta)` in mrad, using lambda and delta in angstroms. This uses abTEM's small-angle relation, alpha = lambda K.
 - **Conservative square semi-angle:** `alpha_square = alpha_circle / sqrt(2)`. A square's corner lies sqrt(2) farther from the center than the midpoint of its edge. This extra CrysDiS check keeps the whole square inside the antialias circle, not just its axes. It is based on requested sampling, before FFT-grid rounding.
@@ -1583,6 +1692,8 @@ The diffraction summary reports the actual saved image dimensions, total pixels 
 - **Approximate targets:** integer-cell tiling and resource limits may prevent a close match. A target is considered reached when both dimensions are within 5%. Odd grid dimensions keep the direct beam centered, so a 128 x 128 target may yield 129 x 129. A shortfall does not necessarily mean memory ran out.
 - **Limits:** FFT grid edge, memory budget, atom cap, up to 4096 repeats per axis, and the conservative square semi-angle. Large targets can require far more atoms and RAM. The FFT grid edge limit defaults to 4096 and can be explicitly raised to 16384.
 - **Prepare report:** chosen repeats, estimated detector dimensions and total pixels at the selected semi-angle, aspect ratio and workspace. Each rotation orientation is searched separately. Manual Repeat x/y are retained for when search is disabled.
+- **Shortfall diagnosis:** Job log compares the selected image with a target-oriented tiling, listing its atom count, FFT dimensions, memory estimate at the current worker count and with one worker, and the limits it exceeds. This estimate does not allocate the larger slab or change settings. The diagnosis is retained in saved results.
+- **Workspace estimate:** `Nx Ny x complex bytes x 16 x workers`, plus two detector-output buffers across saved frames. Complex bytes are 16 in 64-bit mode and 8 in 32-bit mode. The factor 16 is a CrysDiS working-array allowance, not an exact abTEM allocation count. Doubling workers doubles the estimated workspace, not necessarily actual total RAM or speed. Atom arrays, potential storage and browser overhead are additional.
 
 Search never resamples the detector, changes XY sampling or adds strain. Coarser sampling may reduce costs but must remain converged and support the detector angle. A larger repeated specimen is not an experimental selected-area aperture.
 
@@ -1678,6 +1789,7 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         self.show_preview_button.set_visibility(False)
         self.clear_specimen_view()
         self.job_message.set_text("")
+        self.show_search_diagnosis({})
         self.occupancy_note.set_text("")
         self.log_text.set_value("")
         self.diagnostics = ""
@@ -1723,6 +1835,7 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
             self.warnings.set_text("")
             self.occupancy_note.set_text("")
             self.job_message.set_text("Preparing specimen..." if prepare_only else "Calculation running...")
+            self.show_search_diagnosis({})
             self.log_text.set_value("")
             self.log_details.set_value(False)
         except Exception as exc:
@@ -1756,6 +1869,7 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
             else:
                 self.handle_autosave_result(job, status)
                 meta, arrays = job.result()
+                self.show_search_diagnosis(meta)
                 if meta["prepared_only"]:
                     self.configure_specimen_series(None)
                     self.render_specimen(meta)
@@ -1780,6 +1894,11 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         self.prepare_button.set_enabled(self.available)
         self.cancel_button.disable()
         self.update_autosave_controls()
+
+    def show_search_diagnosis(self, meta):
+        text = "\n\n".join(meta.get("search_diagnostics", []))
+        self.search_diagnosis.set_text(text)
+        self.search_diagnosis.set_visibility(bool(text))
 
     def cancel(self):
         self.finish_job()
@@ -2127,6 +2246,8 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
             if count > LARGE_PREVIEW_ATOMS:
                 warning = "Upper bound exceeds one million sites" if upper_bound is not None else "More than one million sites"
                 ui.label(warning + ": static 2D is strongly recommended.").classes("text-warning")
+                if static_specimen_is_schematic(meta):
+                    ui.label("Static 2D uses a single repeat inside the slab outline for the full views, labeled with repeats and thickness.")
             with ui.row().classes("w-full justify-end"):
                 ui.button("Skip preview", on_click=self.skip_specimen_preview).props("outline")
                 def show():
@@ -2157,6 +2278,9 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         # The originating button's dialog is deleted below; use the surviving workspace slot.
         with self.root:
             if self.preview_meta is not meta:
+                return
+            if mode == "static" and static_specimen_is_schematic(meta):
+                await self.render_static_specimen(meta)
                 return
             source = self.specimen_series_meta
             if source is None:
@@ -2201,11 +2325,12 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
 
     def static_specimen_bytes(self, meta, **options):
         source = meta["spec"]["source"]
-        return static_specimen_png(meta, self.static_palette(meta["preview"], source),
-                                  self.static_palette(specimen_repeat_preview(meta), source), **options)
+        repeat_palette = self.static_palette(specimen_repeat_preview(meta), source)
+        full_palette = repeat_palette if static_specimen_is_schematic(meta) else self.static_palette(meta["preview"], source)
+        return static_specimen_png(meta, full_palette, repeat_palette, **options)
 
     async def render_static_specimen(self, meta):
-        if "deferred_specimen_index" in meta:
+        if "deferred_specimen_index" in meta and not static_specimen_is_schematic(meta):
             await self.render_deferred_specimen(meta, "static")
             return
         self.close_preview_dialog()
@@ -2223,7 +2348,8 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
             self.static_preview_data = data
             self.static_specimen.set_source("data:image/png;base64," + base64.b64encode(data).decode("ascii"))
             self.static_specimen.set_visibility(True)
-            self.specimen_info.set_text(f"{meta['spec']['source']['name']} | {meta['preview']['atom_count']:,} atoms/sites | static projections")
+            description = "static schematics + repeating-cell views" if static_specimen_is_schematic(meta) else "static projections"
+            self.specimen_info.set_text(f"{meta['spec']['source']['name']} | {meta['preview']['atom_count']:,} atoms/sites | {description}")
             self.render_cell_details(meta, meta.get("preview_preflight", meta.get("preflight", {})), np.asarray(meta["preview"]["cell_nm"]))
             self.export_button.enable()
         except Exception as exc:
@@ -2388,6 +2514,7 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
             if not search["target_reached"]:
                 lines.append("  Target not reached within 5% in both dimensions. Integer-cell tiling balances square pixels "
                              "and target dimensions under the resource limits; a shortfall need not mean a memory shortage. "
+                             + ("Please see Job log for detailed diagnosis. " if search.get("diagnosis") else "") +
                              "No detector upscaling is applied.")
         counts = meta["preview"].get("element_counts", {})
         if "atom_count_upper_bound" in meta["preview"]:
@@ -2409,6 +2536,7 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
 
     def accept_result(self, meta, arrays, *, reset_view=False):
         backend.validate_result(meta, arrays)
+        self.show_search_diagnosis(meta)
         same_method = self.result is not None and self.result[0]["spec"]["method"] == meta["spec"]["method"]
         previous_mode = (self.view_mode.value if not reset_view and
                          (same_method or self.result is None and self.view_mode.value == "monochrome") else None)
@@ -2426,7 +2554,7 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         selected = meta
         if self.specimen_series_meta:
             describe = (backend.specimen_frame_summary if meta.get("compact_preview") or self.specimen_preview_mode == "skip"
-                        else backend.specimen_frame_meta)
+                        else static_specimen_frame_meta)
             selected = describe(meta, 0)
         self.render_specimen(selected)
         modes = {"indexed": "Indexed spots", "monochrome": "Single-color spots",
@@ -2492,6 +2620,12 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                         self.render_specimen(selected)
                         self.update_specimen_frame_label()
                         return
+                if self.specimen_preview_mode == "static":
+                    selected = await asyncio.to_thread(static_specimen_frame_meta, meta, index)
+                    if request == self.specimen_request:
+                        await self.render_static_specimen(selected)
+                        self.update_specimen_frame_label()
+                    return
                 camera = None
                 if self.specimen_fit_points is not None:
                     camera = await ui.run_javascript(f"""
@@ -2914,7 +3048,7 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                 for index in range(self.export_frame_count("specimen")):
                     self.check_export_cancelled()
                     self.export_progress.set_text(f"Specimen: {index+1} / {self.export_frame_count('specimen')}")
-                    selected = await asyncio.to_thread(backend.specimen_frame_meta, self.result[0], index)
+                    selected = await asyncio.to_thread(static_specimen_frame_meta, self.result[0], index)
                     png = await asyncio.to_thread(self.static_specimen_bytes, selected,
                         size=self.image_dpi() * 4, background=str(self.export_background.value),
                         transparent=self.export_transparent.value, hide_axes=self.export_hide_axes.value)
@@ -3110,20 +3244,13 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                 color, brightness, sizes = self.single_color_style(vals, divisor, frame=i)
                 rgba = np.column_stack([np.tile(to_rgb(color), (len(vals), 1)), brightness])
                 artist = ax.scatter(pos[:,0], pos[:,1], c=rgba, s=(sizes * .75)**2, linewidths=0)
-                fig.set_facecolor("black")
-                ax.set_facecolor("black")
-                ax.tick_params(colors="white")
-                for spine in ax.spines.values():
-                    spine.set_edgecolor("white")
-                for text in (ax.title, ax.xaxis.label, ax.yaxis.label):
-                    text.set_color("white")
             else:
                 artist = ax.scatter(pos[:,0], pos[:,1], c=display_values(vals, self.scale.value, floor), cmap=cmap,
                                     vmin=lower, vmax=upper, s=28)
             if self.labels.value and not hide_labels:
                 for xy, label in zip(pos, labels):
                     ax.annotate(label, xy[:2], xytext=(4,4), textcoords="offset points", fontsize=7,
-                                color="white" if monochrome else "black")
+                                color="white" if self.export_dark_theme.value else "black")
         if not monochrome:
             from matplotlib.ticker import FuncFormatter
             fig.colorbar(artist, ax=ax, label=self.scale.value + " " + intensity_label,
@@ -3132,6 +3259,16 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         return self.finish_plot_png(fig)
 
     def finish_plot_png(self, fig):
+        background, foreground = ("black", "white") if self.export_dark_theme.value else ("white", "black")
+        fig.set_facecolor(background)
+        for axes in fig.axes:
+            axes.set_facecolor(background)
+            axes.tick_params(axis="both", which="both", colors=foreground)
+            for spine in axes.spines.values():
+                spine.set_edgecolor(foreground)
+            for text in (axes.title, axes.xaxis.label, axes.yaxis.label,
+                         axes.xaxis.offsetText, axes.yaxis.offsetText):
+                text.set_color(foreground)
         if self.export_hide_labels.value:
             for axes in fig.axes:
                 axes.set(title="", xlabel="", ylabel="")
@@ -3141,5 +3278,5 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                 axes.xaxis.offsetText.set_visible(False)
                 axes.yaxis.offsetText.set_visible(False)
         out = io.BytesIO()
-        fig.savefig(out, format="png")
+        fig.savefig(out, format="png", facecolor=background, transparent=False)
         return out.getvalue()
