@@ -83,6 +83,10 @@ def initialize() -> None:
     role = "worker" if any(a.startswith("--multiprocessing") for a in sys.argv) else "application"
     if "--abtem-worker" in sys.argv:
         role = "abtem-worker"
+    elif "--batch-worker" in sys.argv:
+        role = "batch-worker"
+    elif "--batch" in sys.argv:
+        role = "batch-runner"
     elif "--startup-error" in sys.argv:
         role = "recovery-dialog"
     # Do not record arbitrary command arguments (which may contain user paths/data).

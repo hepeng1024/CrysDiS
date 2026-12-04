@@ -166,8 +166,10 @@ def file_digest(path):
 
 
 def job_key(name, spec, policy):
+    # Frozen modules live inside the executable, not at their reported .py path.
+    implementation = sys.executable if getattr(sys, "frozen", False) else backend.__file__
     payload = dict(name=name, spec=asdict(spec), resources=policy,
-                   backend_sha256=file_digest(backend.__file__))
+                   backend_sha256=file_digest(implementation))
     return hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
@@ -270,6 +272,12 @@ def worker_main(folder):
         return 1
 
 
+def worker_command(folder):
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--batch-worker", str(folder)]
+    return [sys.executable, str(Path(__file__).resolve()), "--worker", str(folder)]
+
+
 def run_job(path, name, spec, runtime, key, output, log, timeout_hours=0.):
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix=".crysdis-job-", dir=output.parent) as temporary:
@@ -281,7 +289,7 @@ def run_job(path, name, spec, runtime, key, output, log, timeout_hours=0.):
         for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
             env[variable] = str(threads)
         env["NUMBA_NUM_THREADS"] = str(runtime.workers)
-        command = [sys.executable, str(Path(__file__).resolve()), "--worker", str(folder)]
+        command = worker_command(folder)
         flags = dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else dict(start_new_session=True)
         with log.open("w", encoding="utf-8") as logfile:
             process = subprocess.Popen(command, stdout=logfile, stderr=subprocess.STDOUT, env=env, **flags)

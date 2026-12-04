@@ -12,6 +12,29 @@ Each job includes the structure, occupancies, random seed and calculation settin
 
 ## Set Up the Calculation Computer
 
+### Extracted Linux v0.3.0 Package
+
+The rebuilt Linux package includes Python and abTEM. No separate Python/Conda
+installation or browser is needed for batch calculations. Keep the entire
+extracted `CrysDiS` folder together. From a terminal in that folder:
+
+```bash
+./run_CrysDiS_batch.sh --help
+./run_CrysDiS_batch.sh /path/to/jobs --output /path/to/results --workers 4 --memory-mb 4096 --resume
+```
+
+Quote paths containing spaces. Jobs run in filename order. Omit `--workers` and
+`--memory-mb` to answer the resource prompts in an interactive terminal. The
+equivalent executable command is `./CrysDiS --batch ...`; prefer the shell
+launcher because it sets up the bundled runtime libraries. It does not open the
+GUI or render a specimen. Use `./run_CrysDiS.sh` separately to analyze results.
+
+Earlier v0.3.0 candidates without `run_CrysDiS_batch.sh` do not provide this
+entry point. Windows/macOS builds need equivalent early batch/worker dispatch
+and their own verification; this Linux launcher cannot be used on those OSes.
+
+### Source Installation (Any Supported OS)
+
 Use the same CrysDiS revision and Python dependencies on both computers. From the project directory, activate your working environment and install the project if necessary:
 
 ```bash
@@ -20,7 +43,7 @@ python -m pip install -e .
 python -m pip check
 ```
 
-The requirements include abTEM, NumPy, ASE, Dask, threadpoolctl and psutil. The runner itself never imports NiceGUI or launches a browser. It needs a regular Python environment; exporting from a packaged CrysDiS application does not make its executable a standalone batch runner.
+The requirements include abTEM, NumPy, ASE, Dask, threadpoolctl and psutil. The runner itself never imports NiceGUI or launches a browser. Running the `.py` source requires a regular Python environment; the rebuilt Linux launcher above uses its bundled interpreter instead.
 
 ## Run the Queue
 
@@ -67,7 +90,7 @@ Files use the job name and a short settings/backend fingerprint. Existing result
 
 Affine tolerance, incompatible cells, resource checks and other calculation errors fail **that entire job**; the next job starts. A failed rotation series does not produce a misleading partial result archive. The runner never silently changes tolerances, removes difficult orientations or invents results. Ctrl+C stops the current job and queue while retaining earlier completed outputs. On POSIX systems, SIGTERM and terminal hangup also stop the owned worker. Forced kills, power loss and operating-system memory termination cannot guarantee cleanup; completed archives remain usable.
 
-Resume identifies a job by its complete settings, name, resource-selection policy and backend source fingerprint. It does not promise to reuse results across code updates or changed resource policies. Review logs rather than assuming a completed overnight queue means every job succeeded.
+Resume identifies a job by its complete settings, name, resource-selection policy and backend source fingerprint (the bundled executable fingerprint in frozen builds). It does not promise to reuse results across code updates, rebuilt executables or changed resource policies. Review logs rather than assuming a completed overnight queue means every job succeeded.
 
 ## Analyze and Compare
 

@@ -184,6 +184,12 @@ Do not share only `CrysDiS.exe`, because the `--onedir` executable needs the bun
 
 ## Linux Desktop Package
 
+The December 3 v0.3.0 rebuild also includes `run_CrysDiS_batch.sh` for headless
+SAED queues, with the bundled Python/abTEM runtime and no browser requirement.
+See [the batch guide](SAED_BATCH_GUIDE.md). This is wired into the Linux entry
+point; Windows/macOS builders must add equivalent early `--batch` and
+`--batch-worker` dispatch before claiming standalone batch support there.
+
 For the new-laptop walkthrough, previous Linux failure modes, and a ready-to-use
 Codex handoff, see the [Linux Packaging Guide](LINUX_PACKAGING_GUIDE.md).
 
