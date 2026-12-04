@@ -52,7 +52,7 @@ def project_import_limit_bytes():
         _, budget_mb = machine_resources()  # 75% of available RAM; use two-thirds for a 50% import allowance.
         return max(1, min(16 * 1024**3, budget_mb * 1024**2 * 2 // 3))
     except (OSError, ValueError, RuntimeError):
-        return backend.MAX_PROJECT_BYTES
+        return 1024**3
 
 
 def specimen_atom_batch(group_id, positions, colors, sectors, radius):
@@ -547,28 +547,55 @@ def direction(text, optional=False):
     return values
 
 
-def display_values(values, scale="log", floor=1e-8):
+def intensity_range(values, scale="linear"):
+    """Raw data extrema, excluding exact zeros only for a logarithmic minimum."""
+    values = np.asarray(values, dtype=float)
+    values = values[np.isfinite(values) & (values >= 0)]
+    high = float(values.max(initial=0.))
+    if scale == "log":
+        values = values[values > 0]
+    return (float(values.min()) if values.size else 0., high)
+
+
+def logarithmic_minimum(values, limits):
+    low, high = limits
+    if 0 < low < high:
+        return low
+    positive, _ = intensity_range(values, "log")
+    if 0 < positive < high:
+        return positive
+    # A zero lower bound needs a finite log coordinate, even outside the data range.
+    return max(high / 10, np.nextafter(0., 1.)) if high > 0 else 1.
+
+
+def display_values(values, scale="log", floor=None):
     values = np.maximum(np.asarray(values, dtype=float), 0)
     if scale == "log":
+        if floor is None:
+            floor = logarithmic_minimum(values, intensity_range(values, "log"))
         return np.log10(np.maximum(values, floor))
     if scale == "sqrt":
         return np.sqrt(values)
     return values
 
 
-def contrast_domain(values, scale, floor, limits=None):
+def contrast_domain(values, scale, floor=None, limits=None):
     """Color limits in transformed units; input limits are linear intensities."""
     if limits is None:
-        finite = np.asarray(values)[np.isfinite(values)]
-        low = max(0., float(finite.min(initial=0.)))
-        high = max(float(finite.max(initial=0.)), floor)
+        low, high = intensity_range(values, scale)
     else:
         low, high = map(float, limits)
-        if not np.isfinite([low, high]).all() or not 0 <= low < high:
-            raise ValueError("Intensity limits require 0 <= minimum < maximum.")
+        if not np.isfinite([low, high]).all() or not 0 <= low <= high:
+            raise ValueError("Intensity limits require 0 <= minimum <= maximum.")
+    if floor is None:
+        floor = logarithmic_minimum(values, (low, high))
     bounds = display_values([low, high], scale, floor)
     if bounds[1] <= bounds[0]:
-        bounds[1] = bounds[0] + max(abs(bounds[0]) * 1e-6, 1e-12)
+        # Constant data still need a nonzero plotting span; keep reported extrema exact.
+        if high > 0:
+            bounds[0] -= max(abs(bounds[0]) * 1e-6, 1e-6 if scale == "log" else np.finfo(float).tiny)
+        else:
+            bounds[1] = bounds[0] + 1.
     return bounds
 
 
@@ -595,22 +622,27 @@ def detector_axis_range(coordinates):
 def intensity_histogram(values, logarithmic=True, bins=100):
     values = np.asarray(values, dtype=float).ravel()
     values = values[np.isfinite(values) & (values >= 0)]
-    peak = float(values.max(initial=0.))
+    low, high = intensity_range(values, "log" if logarithmic else "linear")
     if logarithmic:
-        positive = values[values > 0]
-        low = max(float(positive.min()) if positive.size else 1e-16, max(peak, 1e-16) * 1e-16)
-        high = max(peak, low * 10)
-        edges = np.geomspace(low, high, bins + 1)
+        if high == 0:
+            low, high = 1., 10.
+        elif low == high:
+            low = max(high / 10, np.nextafter(0., 1.))
+            if low == high:
+                high = np.nextafter(high, np.inf)
+        edges = np.unique(np.geomspace(low, high, bins + 1))
         values = np.maximum(values, low)  # Include zeros in the leftmost bin.
-        centers = np.sqrt(edges[:-1] * edges[1:])
+        centers = np.exp((np.log(edges[:-1]) + np.log(edges[1:])) / 2)
     else:
-        edges = np.linspace(0., max(peak, 1e-16), bins + 1)
+        if low == high:
+            low, high = (0., high) if high > 0 else (0., 1.)
+        edges = np.unique(np.linspace(low, high, bins + 1))
         centers = (edges[:-1] + edges[1:]) / 2
     counts, _ = np.histogram(values, edges)
     return centers, np.diff(edges), counts, (float(edges[0]), float(edges[-1]))
 
 
-def single_color_spot_style(values, peak, size_scaling, scale="linear", floor=1e-8):
+def single_color_spot_style(values, peak, size_scaling, scale="linear", floor=None):
     """Display-only contrast, anchored to the unfiltered frame's peak."""
     values = np.maximum(np.asarray(values, dtype=float), 0.)
     relative = np.clip(values / peak, 0., 1.) if peak > 0 else np.zeros_like(values)
@@ -618,6 +650,8 @@ def single_color_spot_style(values, peak, size_scaling, scale="linear", floor=1e
     if scale == "sqrt":
         brightness = np.sqrt(relative)
     elif scale == "log" and peak > 0:
+        if floor is None:
+            floor = logarithmic_minimum(values, intensity_range(values, "log"))
         floor = max(float(floor), np.finfo(float).tiny)
         lower, upper = np.log10(floor), np.log10(peak)
         if upper > lower:
@@ -691,10 +725,10 @@ def diffraction_colormap(name):
     return LinearSegmentedColormap.from_list(name, stops, N=256)
 
 
-def visible_reflections(arrays, frame, floor, direct=True, detector=False, divisor=1.):
-    values = arrays["intensities"][frame] / divisor
+def visible_reflections(arrays, frame, direct=True, detector=False, divisor=1.):
+    values = np.asarray(arrays["intensities"][frame], dtype=float) / divisor
     positions = arrays["positions"][frame]
-    mask = values >= floor
+    mask = values > 0
     if not direct:
         mask &= np.any(arrays["hkl"] != 0, axis=1)
     if detector:
@@ -986,6 +1020,16 @@ class DynamicalWorkspace:
         .saed-series-slider { width:calc(100% - 40px); margin-inline:20px; }
         .saed-frame-summary { max-width:100%; overflow-wrap:anywhere; }
         .saed-plot { width:100%; height:clamp(360px,64dvh,820px); }
+        .saed-pattern-wrap { position:relative; width:100%; min-width:0; padding-top:36px; }
+        .saed-pattern-expand { position:absolute; top:0; right:0; z-index:2; }
+        /* Plotly tooltips overhang the modebar by 6px; keep them inside the plot. */
+        .saed-pattern-wrap .js-plotly-plot .plotly .modebar,
+        .saed-pattern-dialog .js-plotly-plot .plotly .modebar { right:8px; }
+        .saed-pattern-dialog .q-dialog__inner { overflow:hidden; }
+        .saed-pattern-dialog .saed-pattern-card { width:100%; height:100dvh; max-width:none;
+          max-height:100dvh; padding:8px; gap:0; overflow:hidden; border-radius:0; background:var(--crys-page); }
+        .saed-pattern-card .saed-pattern-heading { flex:none; min-height:36px; width:100%; }
+        .saed-pattern-card .saed-pattern-large { flex:1 1 0; width:100%; min-height:0; min-width:0; }
         .saed-scene { width:100%; height:clamp(360px,64dvh,820px); border-radius:4px; }
         .saed-status { white-space:pre-wrap; overflow-wrap:anywhere; }
         @media(max-width:850px) { .saed-layout { grid-template-columns:minmax(0,1fr); }
@@ -1095,8 +1139,6 @@ class DynamicalWorkspace:
                                     on_change=lambda _: self.render_result()).props("dense outlined suffix=px").classes("w-28").tooltip(
                                     "Standard deviation in native detector pixels along each axis. No new diffraction information is calculated.")
                             with ui.row().classes("w-full items-center gap-3"):
-                                self.floor = IntensityInput("Display floor", value=1e-8, min=1e-16, max=1.,
-                                                       on_change=lambda _: self.render_result()).props("dense outlined step=any").classes("w-36")
                                 self.central = ui.checkbox("Direct beam", value=True, on_change=lambda _: self.render_result())
                                 self.normalize_direct = ui.checkbox("Normalize direct beam to 1", on_change=lambda _: self.render_result()).tooltip(
                                     "Display I/I000 per frame, before contrast. Detector pixels use the central pixel; spots use the integrated (000) reflection. Raw data and curves are unchanged.")
@@ -1111,9 +1153,14 @@ class DynamicalWorkspace:
                                     ui.label("Spot size scaling effect").classes("text-sm")
                                     self.spot_size_scaling = ui.slider(min=0, max=1, step=.01, value=.3,
                                                                       on_change=lambda _: self.render_result()).props("label-always").classes("w-full")
-                                    self.spot_size_scaling.tooltip("Zero gives equal spot diameters; one gives full intensity-dependent size variation. Brightness, the display floor, and calculated intensities are unchanged.")
+                                    self.spot_size_scaling.tooltip("Zero gives equal spot diameters; one gives full intensity-dependent size variation. Brightness and calculated intensities are unchanged.")
                             self.single_color_controls.set_visibility(False)
-                            self.pattern = ui.plotly(self.plot_data(self.empty_figure())).classes("saed-plot")
+                            with ui.element("div").classes("saed-pattern-wrap"):
+                                self.pattern_expand = ui.button(icon="open_in_full", on_click=self.expand_pattern).props(
+                                    "flat round dense aria-label='Enlarge diffraction pattern'").classes("saed-pattern-expand").tooltip(
+                                    "Enlarge diffraction pattern")
+                                self.pattern_expand.disable()
+                                self.pattern = ui.plotly(self.plot_data(self.empty_figure())).classes("saed-plot")
                             self.histogram = ui.plotly(self.plot_data(self.empty_figure())).classes("w-full").style("height:230px")
                             self.histogram.on("plotly_relayout", self.drag_contrast_limit)
                             self.histogram.on("plotly_doubleclick", self.reset_contrast)
@@ -1306,6 +1353,16 @@ class DynamicalWorkspace:
         self.crystal_select.set_options(self.crystal_options())
 
     def build_dialogs(self):
+        with ui.dialog().props("maximized transition-show=none transition-hide=none").classes("saed-pattern-dialog") as self.pattern_dialog:
+            with ui.card().classes("saed-pattern-card"):
+                with ui.row().classes("saed-pattern-heading items-center no-wrap"):
+                    self.pattern_title = ui.label("Diffraction").classes("text-lg min-w-0")
+                    ui.space()
+                    ui.button(icon="close_fullscreen", on_click=self.pattern_dialog.close).props(
+                        "flat round dense aria-label='Restore diffraction panel'").tooltip("Restore diffraction panel (Esc)")
+                self.pattern_large = ui.plotly(self.plot_data(self.empty_figure())).classes("saed-pattern-large")
+        self.pattern_dialog.on("show", self.resize_plots)
+        self.pattern_dialog.on("hide", self.clear_expanded_pattern)
         with ui.dialog() as self.cif_dialog, ui.card().classes("w-96 max-w-full"):
             ui.label("Load CIF").classes("text-lg")
             ui.upload(label="Choose a .cif file", on_upload=self.import_cif, auto_upload=True, max_file_size=25_000_000).props('accept=".cif"').classes("w-full")
@@ -1480,16 +1537,17 @@ The log displays affine deviations below 1e-12 from the identity as zero (below 
 ### Intensities and diffraction displays
 - **Incident beam:** default hover values are calculated intensities relative to the incoming beam.
 - **Normalize direct beam to 1:** displays **I / direct beam** for each frame, before contrast. Pixels use the central pixel; spot views use the integrated (000) reflection. The reference includes the direct beam even when hidden. Other reflections can exceed 1. If the reference is missing or zero, incident-beam-relative values are retained with a warning.
-- **Display only:** contrast, direct-beam visibility, normalization and display floor affect visualization and PNGs. Tables, curves, CSV, NPZ and saved raw results retain incident-beam-relative intensities.
-- **Detector pixels:** preserve diffuse scattering. Indexed spots integrate those pixels. Indices overlay indexed Bragg positions above the display floor; diffuse pixels have no unique Miller indices, and coincident projected reflections share a label.
+- **Display only:** contrast, direct-beam visibility, normalization and Gaussian blur affect visualization and PNGs. Tables, curves, CSV, NPZ and saved raw results retain incident-beam-relative intensities.
+- **Detector pixels:** preserve diffuse scattering. Indexed spots integrate those pixels. Indices overlay indexed Bragg positions with positive intensity; diffuse pixels have no unique Miller indices, and coincident projected reflections share a label.
 - **Color scale / Reverse colors:** apply to pixels, indexed spots and PNGs. Default uses Magma for pixels and Viridis for indexed spots; single-color spots use their own color control.
+- **Enlarge diffraction pattern:** the expand icon above the plot opens the current frame in a full-window view with zoom, pan and hover. Use the shrink icon or Escape to return; the original panel and simulation data are unchanged.
 - **Hover precision:** three decimal places, with scientific notation below 0.01. Saved numerical data retain full precision.
 
 ### Histogram contrast and Gaussian blur
 - **Minimum / maximum intensity:** set the color range, not a physical detector full-well capacity. Values outside it receive the endpoint colors. Limits use the selected normalization in linear units, even with logarithmic contrast.
-- **Histogram zoom:** drag horizontally to zoom and set both limits, or enter limits directly. Double-click or check Auto contrast to restore automatic contrast and the full histogram. Unchecking Auto contrast freezes the current displayed limits without changing the histogram zoom.
-- **Auto contrast and blur:** Auto recalculates the color range from the displayed image, after Gaussian blur. Blur generally lowers the peak, so enabling Auto after blurring with fixed limits can brighten the image. With unchanged display settings, toggling Auto off and back on leaves both the automatic color range and the full histogram unchanged. The histogram always counts original, unblurred intensities.
-- **Histogram counts:** original pixels (or integrated reflections in spot views) before blur and clipping, including the direct beam even when hidden. A log intensity axis collects exact zeros and extremely small values in the first bin. Switching between pixels and integrated spots resets limits because their intensity units differ.
+- **Histogram zoom:** drag horizontally to zoom and set both limits, or enter limits directly. Double-click or check Auto contrast to restore automatic contrast and the full histogram. Unchecking Auto contrast freezes the current limits without changing the histogram zoom. Invalid limits restore the previous limits and histogram view.
+- **Auto contrast and blur:** Auto uses the minimum and maximum of the original, unblurred intensities counted in the histogram, including the direct beam even when hidden. Logarithmic contrast uses the smallest positive intensity because log(0) is undefined; exact zeros receive the lowest color. No adjustable Display floor or weak-spot cutoff is applied. A constant or all-zero frame needs a padded plotting range, but its reported extrema remain exact. Gaussian blur changes the displayed pixels, not the automatic color limits or histogram. For example, if blur reduces a peak from 0.520 to 0.083, the automatic maximum remains 0.520. With Auto off, the limits stay fixed until edited or Auto is enabled again. Direct-beam normalization is separate: it rescales the intensities used by both the display and histogram, without changing the stored results.
+- **Histogram counts:** original pixels (or integrated reflections in spot views) before blur and clipping, including the direct beam even when hidden. A log intensity axis includes exact zeros in the first bin because zero has no logarithmic coordinate. Switching between pixels and integrated spots resets limits because their intensity units differ.
 - **Gaussian blur:** optional detector-pixel filtering of linear intensities before contrast, with sigma in native pixels along each axis and reflecting boundaries. PNGs use the same filter and limits; hover, curves, tables, CSV and NPZ retain original intensities. Blur adds no physical resolution and does not model dose, gain, noise or saturation.
 
 ### Electron wavelength
@@ -1607,6 +1665,9 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
 
     def clear_result(self):
         self.result = None
+        self.pattern_expand.disable()
+        self.pattern_dialog.close()
+        self.clear_expanded_pattern()
         self.specimen_preview_mode = None
         self.approved_preview_atoms = 0
         self.autosave_status.set_text("")
@@ -1823,6 +1884,7 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         self.root.set_visibility(True)
 
     def hide(self):
+        self.pattern_dialog.close()
         self.root.set_visibility(False)
         self.simulator.viewer_header.set_visibility(True)
         self.simulator.viewer_shell.set_visibility(True)
@@ -1855,6 +1917,42 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
     @staticmethod
     def plot_data(figure):
         return {**figure.to_plotly_json(), "config": {"responsive": False, "displaylogo": False}}
+
+    async def expand_pattern(self):
+        if not self.result or not self.pattern.figure.get("data"):
+            return
+        # Preserve the current interactive zoom, which lives only in the browser.
+        try:
+            axes = await ui.run_javascript(f"""
+                const plot = getHtmlElement({self.pattern.id});
+                const layout = plot?._fullLayout;
+                return layout ? Object.fromEntries(['xaxis', 'yaxis'].map(key => [key, {{
+                    range:layout[key].range, autorange:layout[key].autorange
+                }}])) : null;
+            """, timeout=3)
+        except (TimeoutError, RuntimeError):
+            axes = None
+        if self.root.is_deleted or not self.result:
+            return
+        self.update_expanded_pattern(axes)
+        self.pattern_dialog.open()
+
+    def update_expanded_pattern(self, axes=None):
+        # Share immutable trace data on the server; only the layout is customized.
+        figure = dict(self.pattern.figure, layout=copy.deepcopy(self.pattern.figure["layout"]))
+        figure["layout"].pop("width", None)
+        figure["layout"].pop("height", None)
+        figure["layout"]["autosize"] = True
+        if axes:
+            for key in ("xaxis", "yaxis"):
+                figure["layout"].setdefault(key, {}).update(axes[key])
+        self.pattern_large.update_figure(figure)
+        count = len(self.result[0]["frames"])
+        self.pattern_title.set_text("Diffraction" if count == 1 else f"Diffraction: frame {self.frame + 1} / {count}")
+
+    def clear_expanded_pattern(self):
+        # Do not retain another large detector image when the overlay is closed.
+        self.pattern_large.update_figure(self.plot_data(self.empty_figure()))
 
     async def resize_plots(self, _event=None):
         # NiceGUI's default Plotly observer also resizes hidden tab contents.
@@ -1889,7 +1987,7 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                 }}
                 controls.saedResize();
             }}
-            for (const id of {json.dumps([self.pattern.id, self.potential.id, self.curves.id, self.histogram.id])}) {{
+            for (const id of {json.dumps([self.pattern.id, self.pattern_large.id, self.potential.id, self.curves.id, self.histogram.id])}) {{
                 const component = getElement(id);
                 if (!component?.Plotly || !component.$el?.isConnected) continue;
                 const el = component.$el;
@@ -2484,7 +2582,7 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         elif self.result and self.presented_contrast_values is not None:
             detector = self.view_mode.value == "pixels" and f"pixels_{self.frame}" in self.result[1]
             divisor, _, _ = self.display_normalization(detector)
-            # Freeze the rendered range, including automatic zero/floor-only ranges.
+            # Freeze the raw-data extrema, including constant/all-zero frames.
             self.contrast_bounds = tuple(value * divisor for value in self.presented_contrast_values)
             self.render_result()
 
@@ -2493,16 +2591,24 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
             return None
         return np.asarray(self.contrast_bounds) / divisor
 
+    def display_contrast(self, raw, divisor):
+        limits = self.contrast_limits(divisor)
+        if limits is None:
+            limits = intensity_range(raw, self.scale.value)
+        floor = logarithmic_minimum(raw, limits)
+        return limits, floor, contrast_domain(raw, self.scale.value, floor, limits)
+
     def commit_contrast(self, low, high):
         if self.updating_contrast or not self.result:
             return
         try:
             low, high = float(low), float(high)
-            contrast_domain([], "linear", 1e-16, (low, high))
-            if self.scale.value == "log" and high <= max(float(self.floor.value or 1e-8), 1e-16):
-                raise ValueError("For logarithmic contrast, maximum intensity must exceed Display floor.")
+            if not np.isfinite([low, high]).all() or not 0 <= low < high:
+                raise ValueError("Intensity limits require 0 <= minimum < maximum.")
         except (TypeError, ValueError) as exc:
-            self.contrast_note.set_text(str(exc))
+            # Plotly has already applied a mouse zoom; undo it if its limits are invalid.
+            self.render_result()
+            self.contrast_note.set_text(f"{exc} Previous limits and histogram view restored.")
             return
         detector = self.view_mode.value == "pixels" and f"pixels_{self.frame}" in self.result[1]
         divisor, _, _ = self.display_normalization(detector)
@@ -2553,8 +2659,8 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
             self.contrast_max.set_value(self.presented_contrast_values[1])
             divisor, _, _ = self.display_normalization(detector)
             extent = list(domain) if self.histogram_bounds is None else [v / divisor for v in self.histogram_bounds]
-            if self.hist_log_x.value:
-                extent[0] = max(extent[0], min(domain[0], extent[1] / 10))
+            if self.hist_log_x.value and extent[0] <= 0:
+                extent[0] = max(np.nextafter(0., 1.), min(domain[0], extent[1] / 10))
             ticks = intensity_ticks(*extent, logarithmic=self.hist_log_x.value)
             if self.hist_log_x.value:
                 extent = np.log10(extent)
@@ -2569,7 +2675,8 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
             xaxis=dict(title=label, type="log" if self.hist_log_x.value else "linear", range=list(extent), **ticks),
             yaxis=dict(title="Pixels" if detector else "Reflections", type="log" if self.hist_log_y.value else "linear", fixedrange=True),
             margin=dict(l=65, r=25, t=35, b=50), bargap=0, showlegend=False, dragmode="zoom",
-            uirevision=f"hist-{self.frame}-{self.hist_log_x.value}-{self.hist_log_y.value}-{list(extent)}")
+            # histogram_bounds owns the zoom; never retain an unaccepted browser-only range.
+            uirevision=False)
         options = self.plot_data(fig)
         # Keep the double-click event, but let only CrysDiS reset the x range.
         # Plotly's own reset otherwise emits a competing, sometimes delayed range.
@@ -2584,10 +2691,10 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         self.color_scale.set_visibility(not monochrome)
         self.reverse_scale.set_visibility(not monochrome)
         if not self.result:
+            self.pattern_expand.disable()
             return
         meta, arrays = self.result
         i = self.frame
-        floor = max(float(self.floor.value or 1e-8), 1e-16)
         detector = self.view_mode.value == "pixels" and f"pixels_{i}" in arrays
         self.blur.set_enabled(detector)
         self.blur_sigma.set_enabled(detector and self.blur.value)
@@ -2603,15 +2710,13 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         self.normalization_note.set_visibility(bool(note))
         colorbar_title = f"{self.scale.value}<br>{intensity_label}"
         colorscale = self.selected_colorscale()
-        limits = self.contrast_limits(divisor)
+        raw = np.asarray(arrays[f"pixels_{i}"] if detector else arrays["intensities"][i], dtype=float) / divisor
+        active_limits, floor, (lower, upper) = self.display_contrast(raw, divisor)
         fig = self.empty_figure()
         if detector:
-            raw = arrays[f"pixels_{i}"] / divisor
             qx, qy = arrays[f"qx_{i}"], arrays[f"qy_{i}"]
             displayed = detector_display(raw, qx, qy, self.blur_sigma.value or 1. if self.blur.value else 0., self.central.value)
             z = display_values(displayed, self.scale.value, floor)
-            active_limits = contrast_domain(displayed, "linear", floor, limits)
-            lower, upper = contrast_domain(displayed, self.scale.value, floor, active_limits)
             fig.add_trace(go.Heatmap(x=qx.tolist(), y=qy.tolist(), z=z.T.tolist(),
                           customdata=[[format_intensity(v) for v in row] for row in raw.T],
                           zmin=lower, zmax=upper, zsmooth="best" if self.blur.value else False,
@@ -2619,25 +2724,20 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                           hovertemplate="qx: %{x:.5g} nm^-1<br>qy: %{y:.5g} nm^-1<br>" + intensity_label + ": %{customdata}<extra></extra>"))
             if self.labels.value:
                 label_divisor, _, _ = self.display_normalization()
-                pos, _vals, labels = visible_reflections(arrays, i, floor, self.central.value, detector=True, divisor=label_divisor)
+                pos, _vals, labels = visible_reflections(arrays, i, self.central.value, detector=True, divisor=label_divisor)
                 xy, labels = detector_labels(pos, labels)
                 fig.add_trace(go.Scatter(x=[p[0] for p in xy], y=[p[1] for p in xy], mode="text", text=labels,
                                         textposition="top right", textfont=dict(color="white", size=12,
                                             shadow="0 0 2px #000, 0 0 2px #000"),
                                         hoverinfo="skip", showlegend=False))
         else:
-            raw = arrays["intensities"][i] / divisor
-            pos, vals, labels = visible_reflections(arrays, i, floor, self.central.value, divisor=divisor)
+            pos, vals, labels = visible_reflections(arrays, i, self.central.value, divisor=divisor)
             custom = [[label, format_intensity(v)] for label, v in zip(labels, vals)]
             if monochrome:
                 color, brightness, sizes = self.single_color_style(vals, divisor)
-                peak = float(arrays["intensities"][i].max(initial=0.)) / divisor
-                active_limits = limits if limits is not None else (0., peak if peak > 0 else floor)
                 marker = dict(size=sizes.tolist(), color=color, opacity=brightness.tolist(), line=dict(width=0))
                 fig.update_layout(plot_bgcolor="#000000", xaxis_showgrid=False, yaxis_showgrid=False)
             else:
-                active_limits = contrast_domain(vals, "linear", floor, limits)
-                lower, upper = contrast_domain(vals, self.scale.value, floor, active_limits)
                 marker = dict(size=10, color=display_values(vals, self.scale.value, floor).tolist(), colorscale=colorscale,
                               cmin=lower, cmax=upper, showscale=True, colorbar=dict(title=colorbar_title, **intensity_ticks(lower, upper)))
             fig.add_trace(go.Scatter(x=pos[:,0].tolist(), y=pos[:,1].tolist(), mode="markers+text" if self.labels.value else "markers",
@@ -2646,6 +2746,9 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                           hovertemplate="%{customdata[0]}<br>" + intensity_label + ": %{customdata[1]}<br>qx: %{x:.5g} nm^-1<br>qy: %{y:.5g} nm^-1<extra></extra>"))
         fig.update_layout(xaxis=dict(title="qx (1/nm)", zeroline=False), yaxis=dict(title="qy (1/nm)", scaleanchor="x", scaleratio=1, zeroline=False))
         self.pattern.update_figure(self.plot_data(fig))
+        self.pattern_expand.enable()
+        if self.pattern_dialog.value:
+            self.update_expanded_pattern()
         self.render_histogram(raw, active_limits, intensity_label, detector)
         frame = meta["frames"][i]
         settings = meta["spec"]
@@ -2680,18 +2783,11 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         color = str(self.spot_color.value or "").strip()
         if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
             color = SINGLE_COLOR_DEFAULT
-        peak = float(self.result[1]["intensities"][self.frame if frame is None else frame].max(initial=0.)) / divisor
-        brightness, sizes = single_color_spot_style(values, peak, float(self.spot_size_scaling.value or 0.),
-                                                    self.scale.value, max(float(self.floor.value or 1e-8), 1e-16))
-        limits = self.contrast_limits(divisor)
-        if limits is not None:
-            floor = max(float(self.floor.value or 1e-8), 1e-16)
-            if limits[0] == 0:
-                # Match Auto's ratio-before-sqrt and its logarithmic floor fallback.
-                brightness, _ = single_color_spot_style(values, limits[1], 0., self.scale.value, floor)
-            else:
-                lower, upper = contrast_domain(values, self.scale.value, floor, limits)
-                brightness = np.clip((display_values(values, self.scale.value, floor) - lower) / (upper - lower), 0., 1.)
+        raw = np.asarray(self.result[1]["intensities"][self.frame if frame is None else frame], dtype=float) / divisor
+        peak = float(raw.max(initial=0.))
+        _, sizes = single_color_spot_style(values, peak, float(self.spot_size_scaling.value or 0.))
+        _, floor, (lower, upper) = self.display_contrast(raw, divisor)
+        brightness = np.clip((display_values(values, self.scale.value, floor) - lower) / (upper - lower), 0., 1.)
         return color, brightness, sizes
 
     def render_curves(self):
@@ -2980,17 +3076,15 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         ax = fig.add_subplot()
         hide_labels = self.export_hide_labels.value
         i = self.frame if frame is None else frame
-        floor = max(float(self.floor.value or 1e-8), 1e-16)
         monochrome = self.view_mode.value == "monochrome"
         detector = self.view_mode.value == "pixels" and f"pixels_{i}" in arrays
         divisor, intensity_label, _ = self.display_normalization(detector, frame=i)
         cmap = diffraction_colormap(self.selected_colorscale())
-        limits = self.contrast_limits(divisor)
+        raw = np.asarray(arrays[f"pixels_{i}"] if detector else arrays["intensities"][i], dtype=float) / divisor
+        _, floor, (lower, upper) = self.display_contrast(raw, divisor)
         if detector:
-            raw = arrays[f"pixels_{i}"] / divisor
             qx, qy = arrays[f"qx_{i}"], arrays[f"qy_{i}"]
             displayed = detector_display(raw, qx, qy, self.blur_sigma.value or 1. if self.blur.value else 0., self.central.value)
-            lower, upper = contrast_domain(displayed, self.scale.value, floor, limits)
             # Image interpolation only follows the optional Gaussian display filter.
             dx = float(qx[1] - qx[0]) if len(qx) > 1 else 1.
             dy = float(qy[1] - qy[0]) if len(qy) > 1 else 1.
@@ -3004,13 +3098,13 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
             if self.labels.value and not hide_labels:
                 from matplotlib import patheffects
                 label_divisor, _, _ = self.display_normalization(frame=i)
-                pos, _vals, labels = visible_reflections(arrays, i, floor, self.central.value, detector=True, divisor=label_divisor)
+                pos, _vals, labels = visible_reflections(arrays, i, self.central.value, detector=True, divisor=label_divisor)
                 xy, labels = detector_labels(pos, labels)
                 for point, label in zip(xy, labels):
                     ax.annotate(label, point, xytext=(4, 4), textcoords="offset points", fontsize=7, color="white",
                                 path_effects=[patheffects.withStroke(linewidth=1.5, foreground="black")], clip_on=True)
         else:
-            pos, vals, labels = visible_reflections(arrays, i, floor, self.central.value, divisor=divisor)
+            pos, vals, labels = visible_reflections(arrays, i, self.central.value, divisor=divisor)
             if monochrome:
                 from matplotlib.colors import to_rgb
                 color, brightness, sizes = self.single_color_style(vals, divisor, frame=i)
@@ -3024,7 +3118,6 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                 for text in (ax.title, ax.xaxis.label, ax.yaxis.label):
                     text.set_color("white")
             else:
-                lower, upper = contrast_domain(vals, self.scale.value, floor, limits)
                 artist = ax.scatter(pos[:,0], pos[:,1], c=display_values(vals, self.scale.value, floor), cmap=cmap,
                                     vmin=lower, vmax=upper, s=28)
             if self.labels.value and not hide_labels:

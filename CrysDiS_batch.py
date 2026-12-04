@@ -29,6 +29,25 @@ import psutil
 import CrysDiS_abtem_backend as backend
 
 
+def progress_bar(progress):
+    """Plain ASCII also stays readable in redirected logs and Windows terminals."""
+    progress = float(progress)
+    progress = min(1., max(0., progress)) if math.isfinite(progress) else 0.
+    filled = int(progress * 20)
+    return f"[{'#' * filled}{'-' * (20 - filled)}] {progress:6.1%}"
+
+
+def format_elapsed(seconds):
+    # Round before splitting so 59.96 seconds becomes 1m 00.0s, not 60.0s.
+    hours, remainder = divmod(round(max(0., seconds) * 10), 36000)
+    minutes, tenths = divmod(remainder, 600)
+    if hours:
+        return f"{hours}h {minutes:02d}m {tenths / 10:04.1f}s"
+    if minutes:
+        return f"{minutes}m {tenths / 10:04.1f}s"
+    return f"{tenths / 10:.1f}s"
+
+
 def cgroup_directories(membership=Path("/proc/self/cgroup"), mounts=Path("/proc/self/mountinfo")):
     """Locate this process's unified cgroup and all enforced ancestor limits."""
     fallback = [Path("/sys/fs/cgroup")]
@@ -223,7 +242,7 @@ def worker_main(folder):
 
     def report(stage, progress=0.):
         backend.write_json(folder / "status.json", dict(state="running", stage=stage, progress=float(progress)))
-        print(stage, flush=True)
+        print(f"{progress_bar(progress)} {stage}", flush=True)
 
     try:
         request = json.loads((folder / "request.json").read_text(encoding="utf-8"))
@@ -267,14 +286,16 @@ def run_job(path, name, spec, runtime, key, output, log, timeout_hours=0.):
         with log.open("w", encoding="utf-8") as logfile:
             process = subprocess.Popen(command, stdout=logfile, stderr=subprocess.STDOUT, env=env, **flags)
             reason = None
-            last_stage = None
+            last_status = None
             try:
+                print(f"  {progress_bar(0)} Starting calculation worker", flush=True)
                 while process.poll() is None:
                     try:
                         status = json.loads((folder / "status.json").read_text(encoding="utf-8"))
-                        if status.get("stage") != last_stage:
-                            last_stage = status.get("stage")
-                            print(f"  {last_stage}", flush=True)
+                        current = (status.get("stage", "Calculating"), status.get("progress", 0.))
+                        if current != last_status:
+                            last_status = current
+                            print(f"  {progress_bar(current[1])} {current[0]}", flush=True)
                     except (OSError, ValueError):
                         pass
                     if timeout_hours and time.monotonic() - started > timeout_hours * 3600:
@@ -302,6 +323,8 @@ def run_job(path, name, spec, runtime, key, output, log, timeout_hours=0.):
             raise RuntimeError(reason or (status.get("stage") if status.get("state") == "error" else
                 f"Worker exited with code {process.returncode} without a completed result. "
                 "Possible native-library failure or OS memory termination; inspect the job log."))
+        if last_status != ("Saved result", 1.):
+            print(f"  {progress_bar(1)} Saved result", flush=True)
     return time.monotonic() - started
 
 
@@ -334,6 +357,7 @@ def run_queue(argv=None):
     previous = completed_jobs(manifest) if args.resume else {}
     success = skipped = failed = 0
     for index, path in enumerate(paths, 1):
+        started = time.monotonic()
         record = dict(input=str(path), state="failed", resources=asdict(runtime))
         try:
             name, spec = load_job(path)
@@ -356,16 +380,23 @@ def run_queue(argv=None):
             record.update(state="complete", elapsed_seconds=round(elapsed, 3), sha256=file_digest(destination))
             previous[key] = record
             success += 1
-            print(f"  Saved {destination.name} ({elapsed:.1f} s)", flush=True)
+            print(f"  Saved {destination.name}\n  Time taken: {format_elapsed(elapsed)}", flush=True)
         except KeyboardInterrupt:
-            record.update(state="interrupted", error="Stopped by user; remaining jobs were not started.")
+            elapsed = time.monotonic() - started
+            record.update(state="interrupted", elapsed_seconds=round(elapsed, 3),
+                          error="Stopped by user; remaining jobs were not started.")
             append_record(manifest, record)
-            print("\nStopped. Completed result files are retained.", flush=True)
+            print(f"\nStopped after {format_elapsed(elapsed)} in this job. Completed result files are retained.", flush=True)
             return 130
         except Exception as exc:
             failed += 1
-            record["error"] = str(exc)
-            print(f"  FAILED ({path.name}): {exc}\n  Continuing to the next job.", flush=True)
+            elapsed = time.monotonic() - started
+            record.update(error=str(exc), elapsed_seconds=round(elapsed, 3))
+            print(f"  FAILED ({path.name}): {exc}\n  Time taken: {format_elapsed(elapsed)}"
+                  "\n  Continuing to the next job.", flush=True)
+        finally:
+            processed = success + skipped + failed
+            print(f"  Batch {progress_bar(processed / len(paths))} {processed}/{len(paths)} jobs processed", flush=True)
         append_record(manifest, record)
     print(f"\nFinished: {success} {'validated' if args.dry_run else 'saved'}, {skipped} skipped, {failed} failed.", flush=True)
     return 1 if failed else 0
