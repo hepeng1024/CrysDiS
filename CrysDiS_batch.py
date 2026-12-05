@@ -6,6 +6,7 @@ if __name__ == "__main__":
     multiprocessing.freeze_support()
 
 import argparse
+import copy
 import glob
 import hashlib
 import json
@@ -14,6 +15,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,6 +29,220 @@ from datetime import datetime, timezone
 import psutil
 
 import CrysDiS_abtem_backend as backend
+
+
+CHECKPOINT_FORMAT = "crysdis-saed-configuration"
+CHECKPOINT_VERSION = 1
+
+
+def ensemble_key(spec):
+    """Resource choices and assignment do not change the exported experiment."""
+    values = asdict(spec)
+    for name in ("configuration_indices", "workers", "memory_mb"):
+        values.pop(name)
+    return hashlib.sha256(json.dumps(values, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def checkpoint_versions():
+    from importlib.metadata import version
+    return {name: version(name) for name in ("abtem", "ase", "numpy", "scipy")}
+
+
+def checkpoint_record(spec):
+    if spec.configuration_indices is None or len(spec.configuration_indices) != 1:
+        raise ValueError("A checkpoint must represent exactly one global configuration ID.")
+    index = spec.configuration_indices[0]
+    chemical, thermal = backend.configuration_seeds(spec.seed, index)
+    return dict(format=CHECKPOINT_FORMAT, version=CHECKPOINT_VERSION, ensemble_key=ensemble_key(spec),
+                configuration_index=index, total_configurations=spec.configurations,
+                master_seed=spec.seed, chemical_seed=chemical, thermal_seed=thermal)
+
+
+def save_checkpoint(path, spec, meta, arrays):
+    """Commit a self-contained, checksummed checkpoint without staging arrays in RAM."""
+    import numpy as np
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        raise FileExistsError(f"Checkpoint already exists: {path}")
+    meta = dict(meta, configuration_checkpoint=checkpoint_record(spec),
+                checkpoint_versions=checkpoint_versions())
+    backend.validate_result(meta, arrays)
+    with tempfile.TemporaryDirectory(prefix=".config-", dir=path.parent) as temporary:
+        folder = Path(temporary)
+        backend.write_json(folder / "result.json", meta)
+        np.savez_compressed(folder / "arrays.npz", **arrays)
+        checksums = {name: file_digest(folder / name) for name in ("result.json", "arrays.npz")}
+        staged = folder / "checkpoint.zip"
+        with staged.open("wb") as stream:
+            with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
+                archive.writestr("experiment.json", json.dumps(dict(format=backend.PROJECT_FORMAT,
+                    version=1, spec=asdict(spec)), allow_nan=False))
+                archive.write(folder / "result.json", "result.json")
+                archive.write(folder / "arrays.npz", "arrays.npz", compress_type=zipfile.ZIP_STORED)
+                archive.writestr("checksums.json", json.dumps(checksums))
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.exists():
+            raise FileExistsError(f"Checkpoint already exists: {path}")
+        os.replace(staged, path)
+
+
+def load_checkpoint(path):
+    """Verify before using any arrays. Extract only known files, never archive paths."""
+    import numpy as np
+    with zipfile.ZipFile(path) as archive, tempfile.TemporaryDirectory(prefix="crysdis-config-") as temporary:
+        if sorted(archive.namelist()) != ["arrays.npz", "checksums.json", "experiment.json", "result.json"]:
+            raise ValueError(f"Invalid configuration checkpoint: {path}")
+        for name in ("checksums.json", "experiment.json", "result.json"):
+            if archive.getinfo(name).file_size > backend.MAX_PROJECT_BYTES:
+                raise ValueError("Checkpoint metadata exceeds the import limit.")
+        checksums = json.loads(archive.read("checksums.json"))
+        folder = Path(temporary)
+        for name in ("result.json", "arrays.npz"):
+            with archive.open(name) as source, (folder / name).open("wb") as target:
+                shutil.copyfileobj(source, target, length=1024 * 1024)
+            if file_digest(folder / name) != checksums.get(name):
+                raise ValueError(f"Checkpoint checksum mismatch ({name}): {path}")
+        meta = json.loads((folder / "result.json").read_text(encoding="utf-8"))
+        spec = backend.SimulationSpec.from_dict(meta["spec"])
+        info = json.loads(archive.read("experiment.json"))
+        if (info.get("format") != backend.PROJECT_FORMAT or info.get("version") != 1
+                or info.get("spec") != asdict(spec) or meta.get("configuration_checkpoint") != checkpoint_record(spec)):
+            raise ValueError(f"Checkpoint experiment/seed identity mismatch: {path}")
+        with zipfile.ZipFile(folder / "arrays.npz") as inner:
+            entries = inner.infolist()
+            if len(entries) > 3 * backend.MAX_FRAMES + 10 or len({e.filename for e in entries}) != len(entries):
+                raise ValueError("Invalid checkpoint array count.")
+            for entry in entries:
+                with inner.open(entry) as stream:
+                    version = np.lib.format.read_magic(stream)
+                    if version == (1, 0):
+                        shape, _, dtype = np.lib.format.read_array_header_1_0(stream)
+                    elif version == (2, 0):
+                        shape, _, dtype = np.lib.format.read_array_header_2_0(stream)
+                    else:
+                        raise ValueError("Unsupported checkpoint array format.")
+                    if dtype.kind not in "fiu" or math.prod(shape) * dtype.itemsize > entry.file_size - stream.tell():
+                        raise ValueError("Invalid checkpoint array header.")
+        with np.load(folder / "arrays.npz", allow_pickle=False) as loaded:
+            arrays = {key: loaded[key] for key in loaded.files}
+        backend.validate_result(meta, arrays)
+    return spec, meta, arrays
+
+
+def merge_checkpoints(paths, *, require_complete=True, report=lambda *args: None):
+    """Stream one configuration at a time; never average display-transformed data."""
+    import numpy as np
+    paths = list(paths)
+    if not paths:
+        raise ValueError("No .saed-config.zip checkpoints found.")
+    ids, timings, counts, resources = [], [], [], []
+    base_spec = meta = averaged = None
+    for ordinal, path in enumerate(paths):
+        spec, current, arrays = load_checkpoint(path)
+        index = spec.configuration_indices[0]
+        if index in ids:
+            raise ValueError(f"Duplicate configuration ID {index + 1}; do not merge overlapping assignments.")
+        if base_spec is None:
+            base_spec, meta = spec, copy.deepcopy(current)
+            averaged = {key: value.astype(float) if key == "intensities" or key.startswith("pixels_")
+                        else value.copy() for key, value in arrays.items()}
+        else:
+            if ensemble_key(spec) != ensemble_key(base_spec):
+                raise ValueError("Checkpoints belong to different experiments, master seeds or ensemble sizes.")
+            if current.get("checkpoint_versions") != meta.get("checkpoint_versions"):
+                raise ValueError("Checkpoints use different scientific library versions; use matching environments.")
+            if current["frames"] != meta["frames"] or current.get("specimen_frames") != meta.get("specimen_frames"):
+                raise ValueError("Checkpoint frame geometry does not match.")
+            left, right = current.get("specimen_geometries", []), meta.get("specimen_geometries", [])
+            if len(left) != len(right) or any(
+                    a["preview"] != b["preview"] or a.get("repeat_xy") != b.get("repeat_xy")
+                    or a["preflight"]["slab_cell_nm"] != b["preflight"]["slab_cell_nm"]
+                    for a, b in zip(left, right)):
+                raise ValueError("Checkpoint prepared cells do not match.")
+            if set(arrays) - {"potential"} != set(averaged) - {"potential"}:
+                raise ValueError("Checkpoint detector arrays do not match.")
+            for key, value in arrays.items():
+                if key == "potential":
+                    continue
+                if value.shape != averaged[key].shape:
+                    raise ValueError(f"Checkpoint grid/reflection shape mismatch: {key}")
+                if key == "intensities" or key.startswith("pixels_"):
+                    averaged[key] += (value - averaged[key]) / (ordinal + 1)
+                elif not np.allclose(value, averaged[key], rtol=1e-10, atol=1e-12):
+                    raise ValueError(f"Checkpoint reciprocal coordinates/indices differ: {key}")
+            if "potential" in arrays:
+                averaged["potential"] = arrays["potential"].copy()
+                for key in ("potential_extent_nm", "potential_description"):
+                    meta[key] = current[key]
+        ids.append(index)
+        timings.append(current["elapsed_seconds"])
+        counts.append(current.get("configuration_atom_counts", []))
+        resources.append(current.get("runtime_resources", {}))
+        report(f"Merged configuration {index + 1} ({ordinal + 1}/{len(paths)})", (ordinal + 1) / len(paths))
+        del arrays, current
+    missing = sorted(set(range(base_spec.configurations)) - set(ids))
+    if require_complete and missing:
+        sample = ", ".join(str(i + 1) for i in missing[:20])
+        raise ValueError(f"Missing {len(missing)} configuration(s), IDs: {sample}. No complete ensemble was saved.")
+    order = sorted(range(len(ids)), key=ids.__getitem__)
+    base_spec.configuration_indices = sorted(ids)
+    meta["spec"] = asdict(base_spec)
+    meta.pop("configuration_checkpoint", None)
+    meta.pop("checkpoint_versions", None)
+    meta["configuration_ensemble"] = dict(master_seed=base_spec.seed, configuration_indices=sorted(ids),
+        completed=len(ids), requested=base_spec.configurations, complete=not missing,
+        configuration_elapsed_seconds=[timings[i] for i in order],
+        runtime_resources=[resources[i] for i in order], checkpoint_version=CHECKPOINT_VERSION)
+    meta["elapsed_seconds"] = round(sum(timings), 3)
+    if counts and counts[0]:
+        meta["configuration_atom_counts"] = [
+            [counts[i][orientation][0] for i in order] for orientation in range(len(counts[0]))]
+    details = [meta.get("preflight", {}), meta.get("preview_preflight", {})]
+    details += [geometry["preflight"] for geometry in meta.get("specimen_geometries", [])]
+    for detail in details:
+        detail["configurations"] = len(ids)
+    meta["occupancy_summary"] = (f"Master seed {base_spec.seed}: averaged raw intensities from {len(ids)} of "
+        f"{base_spec.configurations} independent thermal/chemical configurations per orientation.")
+    if missing:
+        meta["warnings"].append(f"Partial ensemble: {len(ids)}/{base_spec.configurations} configurations. "
+                                "Merge all configuration checkpoints for the complete result.")
+    backend.validate_result(meta, averaged)
+    return base_spec, meta, averaged
+
+
+def calculate_configurations(spec, runtime, directory, resume, report):
+    """A completed checkpoint contains all angles/thicknesses of one realization."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    paths = []
+    ids = spec.configuration_indices
+    for ordinal, index in enumerate(ids):
+        one = backend.SimulationSpec.from_dict(asdict(spec) | {"configuration_indices": [index]})
+        path = directory / f"config_{index + 1:04d}.saed-config.zip"
+        if resume and path.exists():
+            saved, meta, arrays = load_checkpoint(path)
+            if (ensemble_key(saved) != ensemble_key(spec) or saved.configuration_indices != [index]
+                    or meta.get("checkpoint_versions") != checkpoint_versions()):
+                raise ValueError(f"Incompatible checkpoint: {path}. Use a new output folder or matching software.")
+            del meta, arrays
+            report(f"Configuration {index + 1}/{spec.configurations}: checkpoint verified; skipped", ordinal / len(ids))
+        else:
+            if path.exists():
+                raise FileExistsError(f"Checkpoint already exists. Use --resume or a new output folder: {path}")
+            def progress(stage, fraction=0.):
+                report(f"Configuration {index + 1}/{spec.configurations}: {stage}",
+                       (ordinal + fraction) / len(ids))
+            meta, arrays = backend.simulate(one, progress, resources=runtime, compact_preview=True,
+                                             include_potential=index == 0)
+            save_checkpoint(path, one, meta, arrays)
+            report(f"Saved configuration {index + 1}/{spec.configurations}: {path.name}; "
+                   f"time taken {format_elapsed(meta['elapsed_seconds'])}", (ordinal + 1) / len(ids))
+            del meta, arrays
+        paths.append(path)
+    _, meta, arrays = merge_checkpoints(paths, require_complete=False, report=report)
+    return meta, arrays
 
 
 def progress_bar(progress):
@@ -250,7 +466,11 @@ def worker_main(folder):
         request = json.loads((folder / "request.json").read_text(encoding="utf-8"))
         spec = backend.SimulationSpec.from_dict(request["spec"])
         resources = backend.RuntimeResources(**request["resources"])
-        meta, arrays = backend.simulate(spec, report, resources=resources, compact_preview=True)
+        if spec.configuration_indices is not None:
+            meta, arrays = calculate_configurations(spec, resources, request["checkpoint_directory"],
+                                                   request.get("resume", False), report)
+        else:
+            meta, arrays = backend.simulate(spec, report, resources=resources, compact_preview=True)
         backend.validate_result(meta, arrays)
         meta["batch_job"] = request["batch_job"]
         report("Writing numerical results", 1.)
@@ -278,12 +498,14 @@ def worker_command(folder):
     return [sys.executable, str(Path(__file__).resolve()), "--worker", str(folder)]
 
 
-def run_job(path, name, spec, runtime, key, output, log, timeout_hours=0.):
+def run_job(path, name, spec, runtime, key, output, log, timeout_hours=0., *, checkpoint_directory=None, resume=False):
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix=".crysdis-job-", dir=output.parent) as temporary:
         folder = Path(temporary)
         backend.write_json(folder / "request.json", dict(spec=asdict(spec), resources=asdict(runtime),
-            destination=str(output), batch_job=dict(name=name, key=key, input_file=path.name)))
+            destination=str(output), batch_job=dict(name=name, key=key, input_file=path.name),
+            checkpoint_directory=str(checkpoint_directory) if checkpoint_directory is not None else None,
+            resume=resume))
         env = dict(os.environ, PYTHONUNBUFFERED="1")
         threads = runtime.workers if spec.method == "bloch" else 1
         for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
@@ -338,14 +560,46 @@ def run_job(path, name, spec, runtime, key, output, log, timeout_hours=0.):
 
 def run_queue(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("inputs", nargs="+", help="Exported .saed-job.json files, a folder of jobs, or .saed.zip projects")
+    parser.add_argument("inputs", nargs="*", help="Exported .saed-job.json files, a folder of jobs, or .saed.zip projects")
     parser.add_argument("--output", type=Path, default=Path("saed-results"), help="Result/log folder (default: saed-results)")
     parser.add_argument("--workers", help="CPU worker count or auto; prompts once in an interactive terminal")
     parser.add_argument("--memory-mb", help="Budget in MB, auto (75%% available RAM), or unlimited; prompts once")
-    parser.add_argument("--resume", action="store_true", help="Skip matching successful jobs whose result checksum still matches")
+    parser.add_argument("--resume", action="store_true", help="Reuse verified configuration checkpoints and matching successful jobs")
+    parser.add_argument("--merge-checkpoints", nargs="+", metavar="PATH", help="Merge checkpoint files/folders into one complete .saed.zip")
     parser.add_argument("--timeout-hours", type=float, default=0., help="Per-job timeout; 0 means no timeout")
     parser.add_argument("--dry-run", action="store_true", help="Validate/list jobs without calculating")
     args = parser.parse_args(argv)
+    if args.merge_checkpoints:
+        if args.inputs or args.dry_run or args.resume:
+            parser.error("Use --merge-checkpoints separately from job inputs, --dry-run and --resume.")
+        if not str(args.output).endswith(".saed.zip"):
+            parser.error("For merging, --output must name a .saed.zip file.")
+        try:
+            paths = []
+            for value in args.merge_checkpoints:
+                path = Path(value).expanduser()
+                paths.extend(sorted(path.rglob("*.saed-config.zip")) if path.is_dir() else [path])
+            destination = args.output.expanduser().resolve()
+            if destination.exists():
+                raise FileExistsError(f"Refusing to replace existing result: {destination}")
+            started = time.monotonic()
+            spec, meta, arrays = merge_checkpoints(paths, report=lambda stage, p: print(
+                f"{progress_bar(p)} {stage}", flush=True))
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".crysdis-merge-", dir=destination.parent) as temporary:
+                import numpy as np
+                folder = Path(temporary)
+                backend.write_json(folder / "result.json", meta)
+                np.savez_compressed(folder / "arrays.npz", **arrays)
+                del arrays
+                backend.autosave_project(folder, destination, spec)
+            print(f"Saved {destination}\nMerge time: {format_elapsed(time.monotonic() - started)}", flush=True)
+            return 0
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+            print(f"MERGE FAILED: {exc}", file=sys.stderr)
+            return 1
+    if not args.inputs:
+        parser.error("Supply job inputs, or use --merge-checkpoints PATH ... --output result.saed.zip.")
     try:
         if not math.isfinite(args.timeout_hours) or args.timeout_hours < 0:
             raise ValueError("Timeout must be a finite, nonnegative number of hours.")
@@ -372,6 +626,9 @@ def run_queue(argv=None):
             key = job_key(name, spec, policy)
             record.update(key=key, name=name)
             print(f"\n[{index}/{len(paths)}] {name} ({spec.method}, {spec.experiment})", flush=True)
+            if spec.method == "multislice" and spec.auto_square_pixels:
+                print("  WARNING: this older job/project has an unresolved auto-search. Repeat X/Y may change "
+                      "with this machine's resource settings. Re-export it with the updated CrysDiS to lock repeats.", flush=True)
             if key in previous and saved_result_matches(previous[key], folder):
                 print("  Already completed; checksum verified.", flush=True)
                 skipped += 1
@@ -384,7 +641,19 @@ def run_queue(argv=None):
             destination = unused_path(folder, stem, ".saed.zip")
             log = unused_path(folder / "logs", destination.name.removesuffix(".saed.zip"), ".log")
             record.update(output=destination.name, log=str(log.relative_to(folder)))
-            elapsed = run_job(path, name, spec, runtime, key, destination, log, args.timeout_hours)
+            checkpoints = None
+            if spec.configuration_indices is not None:
+                assignment = hashlib.sha256(json.dumps(spec.configuration_indices).encode()).hexdigest()[:10]
+                root = folder / "checkpoints"
+                root.mkdir(exist_ok=True)
+                stem = f"{ensemble_key(spec)[:20]}_{assignment}"
+                checkpoints = root / stem
+                record["checkpoint_directory"] = str(checkpoints.relative_to(folder))
+                print(f"  Master seed {spec.seed}; assigned configuration IDs "
+                      + ", ".join(str(i + 1) for i in spec.configuration_indices)
+                      + f"\n  Checkpoints: {checkpoints}", flush=True)
+            elapsed = run_job(path, name, spec, runtime, key, destination, log, args.timeout_hours,
+                              checkpoint_directory=checkpoints, resume=args.resume)
             record.update(state="complete", elapsed_seconds=round(elapsed, 3), sha256=file_digest(destination))
             previous[key] = record
             success += 1
@@ -394,7 +663,8 @@ def run_queue(argv=None):
             record.update(state="interrupted", elapsed_seconds=round(elapsed, 3),
                           error="Stopped by user; remaining jobs were not started.")
             append_record(manifest, record)
-            print(f"\nStopped after {format_elapsed(elapsed)} in this job. Completed result files are retained.", flush=True)
+            print(f"\nStopped after {format_elapsed(elapsed)} in this job. Completed results and configuration "
+                  "checkpoints are retained. Use --resume with the same output folder.", flush=True)
             return 130
         except Exception as exc:
             failed += 1

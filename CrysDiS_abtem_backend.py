@@ -35,6 +35,7 @@ MAX_CONFIGURATIONS = 1024
 MAX_CELL_SEARCH = 100
 MAX_AFFINE_PERCENT = 100
 MAX_MULTISLICE_GRID = 16384
+MAX_MANUAL_REPEATS = 100
 MAX_AUTO_REPEATS = 4096
 DETECTOR_GRID_TARGETS = (128, 256, 512, 1024, 2048, 4096)
 AFFINE_NUMERICAL_TOLERANCE_PERCENT = 1e-4
@@ -85,6 +86,8 @@ class SimulationSpec:
     repeat_x: int = 3
     repeat_y: int = 3
     auto_square_pixels: bool = False
+    # Exported auto-search choices, one pair per rotation orientation (otherwise one).
+    repeat_plan: list[list[int]] | None = None
     detector_grid_target: int = 128
     max_grid_points: int = 4096
     max_repetitions: int = 6
@@ -99,6 +102,8 @@ class SimulationSpec:
     element_sigmas: dict = field(default_factory=dict)
     configurations: int = 8
     seed: int = 42
+    # Zero-based global IDs in a master-seed ensemble; None keeps ordinary jobs.
+    configuration_indices: list[int] | None = None
     # Retain old project values; occupancy handling is now automatic for both solvers.
     occupancy_mode: str = "auto"
     workers: int = 4
@@ -136,7 +141,9 @@ class SimulationSpec:
                 raise ValueError(f"{key.replace('_', ' ')} must be between {low} and {high}.")
             setattr(self, key, value)
         for key, low, high in (("series_count", 2, MAX_FRAMES), ("precession_steps", 3, 180),
-                               ("repeat_x", 1, 20), ("repeat_y", 1, 20), ("max_repetitions", 1, MAX_CELL_SEARCH),
+                               ("repeat_x", 1, MAX_AUTO_REPEATS if self.repeat_plan is not None else MAX_MANUAL_REPEATS),
+                               ("repeat_y", 1, MAX_AUTO_REPEATS if self.repeat_plan is not None else MAX_MANUAL_REPEATS),
+                               ("max_repetitions", 1, MAX_CELL_SEARCH),
                                ("max_grid_points", 32, MAX_MULTISLICE_GRID),
                                ("configurations", 1, MAX_CONFIGURATIONS), ("seed", 0, 2**31-1), ("workers", 1, MAX_WORKERS),
                                ("max_beams", 10, 6000), ("memory_mb", 128, MAX_MEMORY_MB)):
@@ -147,6 +154,16 @@ class SimulationSpec:
         for name in ("thermal", "allow_transform", "auto_square_pixels"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"Invalid {name} switch.")
+        if self.repeat_plan is not None:
+            count = self.series_count if self.experiment == "rotation" else 1
+            if (self.method != "multislice" or self.auto_square_pixels
+                    or not isinstance(self.repeat_plan, list) or len(self.repeat_plan) != count
+                    or any(not isinstance(pair, list) or len(pair) != 2
+                           or any(type(r) is not int or not 1 <= r <= MAX_AUTO_REPEATS for r in pair)
+                           for pair in self.repeat_plan)
+                    or self.repeat_plan[0] != [self.repeat_x, self.repeat_y]):
+                raise ValueError("Invalid locked repeat plan: use one Repeat X/Y pair per orientation, "
+                                 "with auto-search disabled and Repeat X/Y matching the first pair.")
         for key in ("zone", "horizontal"):
             v = getattr(self, key)
             if v is None and key == "horizontal":
@@ -172,6 +189,18 @@ class SimulationSpec:
             if a.shape not in ((), (3,)) or not np.isfinite(a).all() or np.any(a < 0) or np.any(a > MAX_SIGMA_ANGSTROM):
                 raise ValueError(f"Invalid displacement for {symbol}: use 0 to {MAX_SIGMA_ANGSTROM} \u00c5, or an x/y/z triplet.")
         validate_source(self.source)
+        if self.configuration_indices is not None:
+            ids = self.configuration_indices
+            if (self.method != "multislice" or self.auto_square_pixels
+                    or not isinstance(ids, list) or not ids
+                    or any(type(i) is not int or not 0 <= i < self.configurations for i in ids)
+                    or ids != sorted(set(ids))):
+                raise ValueError("Configuration IDs must be unique, sorted, zero-based IDs below Configurations, "
+                                 "for a multislice job with fixed repeats.")
+            if not self.thermal and all(len(group) == 1 and abs(group[0][1] - 1.) <= 1e-6
+                                        for group in chemical_groups(self).values()):
+                raise ValueError("Configuration checkpoints require thermal displacements or mixed/partial occupancies. "
+                                 "An ordered static specimen only needs one calculation.")
 
 
 def validate_source(source: dict) -> None:
@@ -435,7 +464,8 @@ def square_pixel_repeats(spec, lengths, atoms_per_repeat, nz, resources=None):
     return repeats, search
 
 
-def prepare_multislice(spec: SimulationSpec, atoms, *, include_geometry=False, resources=None):
+def plan_multislice(spec: SimulationSpec, atoms, *, include_geometry=False, resources=None, orientation_index=0):
+    """Resolve tiling and check resources without allocating the repeated slab."""
     import abtem
     from ase import Atoms
     resources = compute_resources(spec, resources)
@@ -476,7 +506,9 @@ def prepare_multislice(spec: SimulationSpec, atoms, *, include_geometry=False, r
     nz = max(1, math.ceil(target / orthogonal.cell[2, 2]))
     repeats = (spec.repeat_x, spec.repeat_y)
     search = None
-    if spec.auto_square_pixels:
+    if spec.repeat_plan is not None:
+        repeats = tuple(spec.repeat_plan[orientation_index if spec.experiment == "rotation" else 0])
+    elif spec.auto_square_pixels:
         repeats, search = square_pixel_repeats(spec, orthogonal.cell.lengths(), len(orthogonal), nz, resources)
     if len(orthogonal) * repeats[0] * repeats[1] * nz > MAX_ATOMS:
         raise ValueError(f"Prepared slab would exceed {MAX_ATOMS:,} atoms before the thickness cut. Reduce thickness or lateral repetitions.")
@@ -494,24 +526,42 @@ def prepare_multislice(spec: SimulationSpec, atoms, *, include_geometry=False, r
                          f"{resources.memory_mb} MB budget (grid {grid[0]} x {grid[1]}, {resources.workers} CPU workers). "
                          "Increase XY sampling for a coarser grid, decrease Repeat x/y or CPU workers, "
                          "or raise Memory budget only if sufficient RAM is available.")
-    slab = orthogonal * (*repeats, nz)
-    slab = slab[slab.positions[:, 2] < target - 1e-7]
-    slab.cell[2, 2] = target
-    if not len(slab):
-        raise ValueError("The selected slab contains no atoms.")
+    slab_cell = orthogonal.cell.array.copy()
+    slab_cell[0] *= repeats[0]
+    slab_cell[1] *= repeats[1]
+    slab_cell[2, 2] = target
     details = {
         "affine_adjustment_percent": change, "affine_matrix": affine.tolist(), "grid": grid.tolist(),
         "oriented_cell_nm": (atoms.cell.array / 10).tolist(),
         "orthogonal_cell_nm": (orthogonal.cell.array / 10).tolist(),
-        "slab_cell_nm": (slab.cell.array / 10).tolist(),
+        "slab_cell_nm": (slab_cell / 10).tolist(),
         "slices": slices, "working_memory_estimate_mb": round(memory / 1024**2, 1), "disordered": disordered,
-        "configurations": spec.configurations if spec.thermal or disordered else 1}
+        "configurations": (len(spec.configuration_indices) if spec.configuration_indices is not None
+                           else spec.configurations) if spec.thermal or disordered else 1}
     details.update(repeat_xy=list(repeats), detector_grid_estimate=detector_grid.tolist())
     if search is not None:
         details["square_pixel_search"] = search
     if include_geometry:
         details["repeat_preview"] = preview_atoms(orthogonal, spec.source)
-    return slab, atoms.cell.array @ affine, populations, details
+    return orthogonal, atoms.cell.array @ affine, populations, details
+
+
+def prepare_multislice(spec: SimulationSpec, atoms, *, include_geometry=False, resources=None, orientation_index=0):
+    try:
+        orthogonal, reference, populations, details = plan_multislice(spec, atoms,
+            include_geometry=include_geometry, resources=resources, orientation_index=orientation_index)
+    except ValueError as exc:
+        if spec.repeat_plan is not None:
+            raise ValueError(f"{exc} Saved repeats were not changed; no new search was performed.") from exc
+        raise
+    target = (spec.series_stop if spec.experiment == "thickness" else spec.thickness_nm) * 10
+    nz = max(1, math.ceil(target / orthogonal.cell[2, 2]))
+    slab = orthogonal * (*details["repeat_xy"], nz)
+    slab = slab[slab.positions[:, 2] < target - 1e-7]
+    slab.cell[2, 2] = target
+    if not len(slab):
+        raise ValueError("The selected slab contains no atoms.")
+    return slab, reference, populations, details
 
 
 def sigmas_for(spec, atoms):
@@ -648,10 +698,11 @@ def specimen_frame_meta(meta, index):
 
 
 def simulate(spec: SimulationSpec, report: Callable = lambda *a, **k: None, prepare_only=False,
-             *, resources: RuntimeResources | None = None, compact_preview=False) -> tuple[dict, dict]:
+             *, resources: RuntimeResources | None = None, compact_preview=False,
+             include_potential=True) -> tuple[dict, dict]:
     """Calculate results, optionally retaining only repeat geometry for multislice previews.
 
-    Prepare-only and beam-tilt precession retain their ordinary previews.
+    Prepare-only and ordinary beam-tilt precession retain their original previews.
     """
     import abtem
     import dask
@@ -664,13 +715,14 @@ def simulate(spec: SimulationSpec, report: Callable = lambda *a, **k: None, prep
     with abtem.config.set({"device": "cpu", "fft": "numpy", "precision": spec.precision,
                            "diagnostics.progress_bar": False, "diagnostics.task_progress": False}), \
          dask.config.set(scheduler="threads", num_workers=dask_workers), threadpool_limits(limits=blas_threads):
-        meta, arrays = _simulate(spec, report, prepare_only, runtime, compact_preview=compact_preview)
+        meta, arrays = _simulate(spec, report, prepare_only, runtime, compact_preview=compact_preview,
+                                 include_potential=include_potential)
     if resources is not None:
         meta["runtime_resources"] = dict(asdict(runtime), dask_workers=dask_workers, blas_threads=blas_threads)
     return meta, arrays
 
 
-def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=False):
+def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=False, include_potential=True):
     import abtem
     from abtem.bloch import BlochWaves, StructureFactor
     from scipy.spatial.transform import Rotation
@@ -683,7 +735,7 @@ def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=Fal
             "warnings": [], "frames": [], "method": spec.method, "preview": preview_atoms(atoms, spec.source, merge_sites=True)}
     arrays: dict[str, np.ndarray] = {}
     compact_preview = bool(compact_preview and not prepare_only and spec.method == "multislice"
-                           and spec.experiment != "precession")
+                           and (spec.experiment != "precession" or spec.configuration_indices is not None))
     if compact_preview:
         meta["compact_preview"] = True
     inspect_series = not prepare_only and (spec.experiment in {"rotation", "thickness"} or
@@ -750,7 +802,12 @@ def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=Fal
                 records.append((result.miller_indices, values[ti], coords[min(ti, len(coords)-1)]))
                 meta["frames"].append({"thickness_nm": float(thickness / 10), "angle_deg": float(angle)})
         else:
-            slab, reference_cell, populations, details = prepare_multislice(spec, oriented, include_geometry=True, resources=resources)
+            if spec.repeat_plan is not None:
+                rx, ry = spec.repeat_plan[angle_index if spec.experiment == "rotation" else 0]
+                report(f"Locked repeats: orientation {angle_index + 1}, Repeat X = {rx}, Repeat Y = {ry}. "
+                       "Checking local resources; auto-search will not run.", angle_index / len(angles))
+            slab, reference_cell, populations, details = prepare_multislice(spec, oriented, include_geometry=True,
+                resources=resources, orientation_index=angle_index)
             repeat_preview = details.pop("repeat_preview", None)
             meta["preflight"] = details
             if spec.auto_square_pixels:
@@ -810,9 +867,11 @@ def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=Fal
                                  "only if sufficient RAM is available.")
             total = None
             atom_counts = []
-            for ci in range(nconfigs):
-                report(f"Multislice: orientation {angle_index+1}/{len(angles)}, configuration {ci+1}/{nconfigs}",
-                       (angle_index + ci/nconfigs) / len(angles))
+            ids = spec.configuration_indices if spec.configuration_indices is not None else range(nconfigs)
+            for ordinal, ci in enumerate(ids):
+                report(f"Multislice: orientation {angle_index+1}/{len(angles)}, configuration {ordinal+1}/{nconfigs}"
+                       + (f" (global ID {ci+1}/{spec.configurations})" if spec.configuration_indices is not None else ""),
+                       (angle_index + ordinal/nconfigs) / len(angles))
                 chemical_seed, thermal_seed = configuration_seeds(spec.seed, ci)
                 config = sampled_atoms(slab, populations, np.random.default_rng(chemical_seed)) if details["disordered"] else slab
                 atom_counts.append(len(config))
@@ -842,7 +901,7 @@ def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=Fal
                 frame = len(meta["frames"])
                 if inspect_series:
                     meta["specimen_frames"].append(dict(geometry=geometry_index, thickness_nm=float(thickness / 10),
-                                                         angle_deg=float(angle), result_frame=frame))
+                        angle_deg=float(angle), result_frame=0 if spec.experiment == "precession" else frame))
                 if spec.experiment == "precession":
                     contribution = np.asarray(patterns[ti], dtype=float) / len(angles)
                     if "pixels_0" in arrays:
@@ -856,7 +915,7 @@ def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=Fal
                     arrays[f"qy_{frame}"] = np.asarray(xy[1]) * 10
                 records.append((indexed.miller_indices, intensities[ti], coords[min(ti, len(coords)-1)]))
                 meta["frames"].append({"thickness_nm": float(thickness / 10), "angle_deg": float(angle)})
-            if angle_index == 0:
+            if angle_index == 0 and include_potential:
                 # Stream the static projection instead of materializing a full 3D potential.
                 preview_config = sampled_atoms(slab, populations, np.random.default_rng(configuration_seeds(spec.seed, 0)[0])) if details["disordered"] else slab
                 pp = abtem.Potential(preview_config, sampling=max(spec.sampling_angstrom, .15),
@@ -906,9 +965,61 @@ def project_bytes(spec: SimulationSpec, result: tuple[dict, dict] | None = None)
     return out.getvalue()
 
 
-def job_bytes(spec: SimulationSpec, name: str = "") -> bytes:
+def frozen_job_spec(spec: SimulationSpec, prepared=()) -> SimulationSpec:
+    """Freeze current auto-search choices locally, reusing only matching preparation results."""
+    spec = SimulationSpec.from_dict(asdict(spec))
+    if spec.method != "multislice" or not spec.auto_square_pixels:
+        return spec
+    angles = (np.linspace(spec.series_start, spec.series_stop, spec.series_count)
+              if spec.experiment == "rotation" else np.array([0.]))
+    chosen = {}
+    for meta in prepared:
+        if not meta:
+            continue
+        try:
+            matching = asdict(SimulationSpec.from_dict(meta["spec"])) == asdict(spec)
+        except (ValueError, KeyError, TypeError):
+            matching = False
+        if not matching:
+            continue
+        for frame in meta.get("specimen_frames", []):
+            index = int(np.argmin(abs(angles - frame["angle_deg"])))
+            if abs(angles[index] - frame["angle_deg"]) < 1e-8:
+                geometry = meta["specimen_geometries"][frame["geometry"]]
+                chosen.setdefault(index, list(geometry["repeat_xy"]))
+        # Prepare inspects only the initial orientation, even for rotation series.
+        if abs(meta.get("preview_angle_deg", 0.) - angles[0]) < 1e-8:
+            details = meta.get("preview_preflight", meta.get("preflight", {}))
+            if "repeat_xy" in details:
+                chosen.setdefault(0, list(details["repeat_xy"]))
+    if len(chosen) < len(angles):
+        from scipy.spatial.transform import Rotation
+        atoms, _ = base_atoms(spec)
+        for index, angle in enumerate(angles):
+            if index in chosen:
+                continue
+            oriented = atoms.copy()
+            if spec.experiment == "rotation":
+                r = Rotation.from_euler(spec.rotation_axis, angle, degrees=True).as_matrix()
+                oriented.positions[:] = oriented.positions @ r.T
+                oriented.cell[:] = oriented.cell.array @ r.T
+            try:
+                _, _, _, details = plan_multislice(spec, oriented)
+            except ValueError as exc:
+                raise ValueError(f"Cannot lock repeats for orientation {index + 1} ({angle:g} deg): {exc}") from exc
+            chosen[index] = details["repeat_xy"]
+    spec.repeat_plan = [chosen[index] for index in range(len(angles))]
+    spec.repeat_x, spec.repeat_y = spec.repeat_plan[0]
+    spec.auto_square_pixels = False
     spec.validate()
-    return (json.dumps(dict(format=JOB_FORMAT, version=1, name=name or spec.source.get("name", "saed"),
+    return spec
+
+
+def job_bytes(spec: SimulationSpec, name: str = "", *, prepared=()) -> bytes:
+    spec = frozen_job_spec(spec, prepared)
+    # Older runners must reject locked plans rather than re-run an automatic search.
+    version = 3 if spec.configuration_indices is not None else 2 if spec.repeat_plan is not None else 1
+    return (json.dumps(dict(format=JOB_FORMAT, version=version, name=name or spec.source.get("name", "saed"),
                             spec=asdict(spec)), indent=2, allow_nan=False) + "\n").encode("utf-8")
 
 
@@ -916,12 +1027,41 @@ def read_job(data: bytes) -> tuple[str, SimulationSpec]:
     if len(data) > MAX_PROJECT_BYTES:
         raise ValueError("Job file exceeds the import limit.")
     info = json.loads(data)
-    if info.get("format") != JOB_FORMAT or info.get("version") != 1:
+    if (not isinstance(info, dict) or info.get("format") != JOB_FORMAT or info.get("version") not in (1, 2, 3)
+            or not isinstance(info.get("spec"), dict)):
         raise ValueError("Unsupported SAED job format/version. Export this job from CrysDiS again.")
     name = info.get("name", "saed")
     if not isinstance(name, str) or not name.strip() or len(name) > 500:
         raise ValueError("Job name must contain 1 to 500 characters.")
     return name, SimulationSpec.from_dict(info["spec"])
+
+
+def configuration_job_groups(spec: SimulationSpec, groups=1, *, group_sizes=None, prepared=()) -> list[SimulationSpec]:
+    """Resolve tiling once, then partition global IDs without changing the master seed."""
+    spec = SimulationSpec.from_dict(asdict(spec))
+    ids = spec.configuration_indices or list(range(spec.configurations))
+    if group_sizes is not None:
+        if (not isinstance(group_sizes, list) or not group_sizes
+                or any(type(size) is not int or size < 1 for size in group_sizes)):
+            raise ValueError("Configurations per group must be positive whole numbers, for example 12, 3, 1.")
+        if sum(group_sizes) != len(ids):
+            raise ValueError(f"Configurations per group must add up to {len(ids)} available configurations "
+                             f"(received {sum(group_sizes)}).")
+        parts = np.split(ids, np.cumsum(group_sizes)[:-1])
+    else:
+        if type(groups) is not int or not 1 <= groups <= len(ids):
+            raise ValueError(f"Job groups must be between 1 and {len(ids)}.")
+        parts = np.array_split(ids, groups)
+    spec = frozen_job_spec(spec, prepared)
+    if spec.repeat_plan is None and spec.method == "multislice":
+        count = spec.series_count if spec.experiment == "rotation" else 1
+        spec.repeat_plan = [[spec.repeat_x, spec.repeat_y] for _ in range(count)]
+    jobs = []
+    for part in parts:
+        values = asdict(spec)
+        values["configuration_indices"] = part.tolist()
+        jobs.append(SimulationSpec.from_dict(values))
+    return jobs
 
 
 def read_project(data: bytes, *, max_bytes=MAX_PROJECT_BYTES) -> tuple[SimulationSpec, tuple[dict, dict] | None]:
@@ -996,7 +1136,8 @@ def validate_result(meta, arrays):
                 raise ValueError("Invalid specimen series cell.")
             if meta["method"] == "multislice":
                 repeats = geometry.get("repeat_xy", [])
-                repeat_limit = MAX_AUTO_REPEATS if meta["spec"].get("auto_square_pixels", False) else 20
+                repeat_limit = (MAX_AUTO_REPEATS if meta["spec"].get("auto_square_pixels", False)
+                                or meta["spec"].get("repeat_plan") is not None else MAX_MANUAL_REPEATS)
                 if (len(repeats) != 2 or any(type(r) is not int or not 1 <= r <= repeat_limit for r in repeats)
                         or "source_indices" not in geometry["preview"]
                         or not np.allclose(cell, np.diag(np.diag(cell))) or np.any(np.diag(cell) <= 0)):

@@ -1144,10 +1144,11 @@ class DynamicalWorkspace:
                 ui.button(icon="arrow_back", on_click=self.hide).props("flat round aria-label='Return to crystal viewer'").tooltip("Return to crystal viewer")
                 ui.label("Dynamical SAED").classes("text-xl font-semibold")
                 ui.space()
-                ui.button("Open", icon="folder_open", on_click=self.open_project_dialog).props("flat dense")
+                ui.button("Open", icon="folder_open", on_click=self.open_project_dialog).props("flat dense").tooltip(
+                    "Open a saved experiment ZIP or load a simulation job JSON into the controls.")
                 ui.button("Save project", icon="save", on_click=self.save_project).props("flat dense")
                 ui.button("Export job", icon="file_download", on_click=self.open_job_export).props("flat dense").tooltip(
-                    "Export the current structure and simulation inputs for the headless batch runner. No calculation required.")
+                    "Export current inputs for the batch runner. Auto-search repeats are resolved here and locked; no diffraction calculation required.")
                 ui.button("New", icon="add", on_click=self.new_project).props("flat dense")
                 ui.button(icon="help_outline", on_click=self.help_dialog).props("flat round").tooltip("Simulation methods and units")
             if not self.available:
@@ -1351,8 +1352,20 @@ class DynamicalWorkspace:
                     else:
                         self.number("sampling_angstrom", "XY sampling", .02, 1, "\u00c5")
                         self.number("slice_angstrom", "Slice thickness", .05, 10, "\u00c5")
-                        self.number("repeat_x", "Repeat x", 1, 20, integer=True).set_enabled(not self.values["auto_square_pixels"])
-                        self.number("repeat_y", "Repeat y", 1, 20, integer=True).set_enabled(not self.values["auto_square_pixels"])
+                        plan = self.values.get("repeat_plan")
+                        repeat_limit = backend.MAX_AUTO_REPEATS if plan else backend.MAX_MANUAL_REPEATS
+                        self.number("repeat_x", "Repeat x", 1, repeat_limit, integer=True).set_enabled(not self.values["auto_square_pixels"] and not plan)
+                        self.number("repeat_y", "Repeat y", 1, repeat_limit, integer=True).set_enabled(not self.values["auto_square_pixels"] and not plan)
+                        if plan:
+                            if self.values["experiment"] == "rotation":
+                                angles = np.linspace(self.values["series_start"], self.values["series_stop"], len(plan))
+                                ui.table(columns=[dict(name=k, label=label, field=k) for k, label in
+                                    (("angle", "Angle (deg)"), ("x", "Repeat X"), ("y", "Repeat Y"))],
+                                    rows=[dict(angle=f"{a:g}", x=p[0], y=p[1]) for a, p in zip(angles, plan)],
+                                    row_key="angle", pagination=10).props("dense flat").classes("saed-full w-full")
+                            ui.button("Edit repeats" if max(plan[0]) <= backend.MAX_MANUAL_REPEATS else "New search",
+                                icon="lock_open", on_click=self.unlock_repeats).props("flat dense").classes("saed-full").tooltip(
+                                    "Release the saved repeat plan. Batch jobs otherwise keep these exact repeats and only recheck resources.")
                         ui.checkbox("Auto square-pixel search", value=self.values["auto_square_pixels"],
                             on_change=lambda e: self.set_value("auto_square_pixels", e.value, rebuild=True)).classes("saed-full").tooltip(
                                 "Search lateral repeats for nearly equal reciprocal pixel spacing and a native detector grid near the target. "
@@ -1380,6 +1393,11 @@ class DynamicalWorkspace:
                     sigma = ui.textarea("Element RMS overrides (\u00c5, JSON)", value=sigma_text, on_change=lambda e: self.set_value("element_sigmas", e.value)).props("dense outlined autogrow").classes("saed-full")
                     sigma.tooltip('Optional per-element RMS in \u00c5, e.g. {"Ni": 0.08}. Triplets refer to the prepared simulation Cartesian x/y/z axes, not the original crystallographic axes.')
                     self.number("seed", "Random seed", 0, 2**31-1, integer=True, tip="Repeat the same random snapshots with the same specimen and settings. Different configuration numbers still use different random draws.").set_enabled(self.values["method"] == "multislice")
+                    assigned = self.values.get("configuration_indices")
+                    if assigned is not None:
+                        ui.label("Assigned configuration IDs: " + ", ".join(str(i + 1) for i in assigned)).classes("saed-full break-words")
+                        ui.button("All configurations", icon="select_all", on_click=lambda: self.set_value(
+                            "configuration_indices", None, rebuild=True)).props("flat dense").classes("saed-full")
             with self.section("Compute limits", "memory"):
                 with ui.element("div").classes("saed-fields"):
                     self.number("workers", "CPU workers", 1, backend.MAX_WORKERS, integer=True,
@@ -1421,10 +1439,34 @@ class DynamicalWorkspace:
         return ui.checkbox(label, value=self.values[key], on_change=lambda e: self.set_value(key, e.value)).classes("saed-full").tooltip(tip)
 
     def set_value(self, key, value, rebuild=False):
+        if (self.values.get("configuration_indices") is not None and value != self.values.get(key)
+                and key in {"method", "configurations", "auto_square_pixels", "thermal", "experiment",
+                            "series_count", "series_start", "series_stop", "rotation_axis"}):
+            self.values["configuration_indices"] = None
+            rebuild = True
+            ui.notify("Configuration assignment released for the changed experiment.", type="info")
+        if self.values.get("repeat_plan") and value != self.values.get(key):
+            if key == "auto_square_pixels" or key in {"method", "experiment", "series_count", "series_start", "series_stop", "rotation_axis"}:
+                self.values["repeat_plan"] = None
+                self.values["repeat_x"] = min(self.values["repeat_x"], backend.MAX_MANUAL_REPEATS)
+                self.values["repeat_y"] = min(self.values["repeat_y"], backend.MAX_MANUAL_REPEATS)
+                self.values["auto_square_pixels"] = True
+                rebuild = True
+                ui.notify("Saved repeat plan released; auto-search will resolve the changed experiment.", type="info")
         self.values[key] = value
         self.mark_stale()
         if rebuild:
             self.build_controls()
+
+    def unlock_repeats(self):
+        self.values["repeat_plan"] = None
+        self.values["auto_square_pixels"] = max(self.values["repeat_x"], self.values["repeat_y"]) > backend.MAX_MANUAL_REPEATS
+        if self.values["auto_square_pixels"]:
+            self.values["repeat_x"], self.values["repeat_y"] = 3, 3
+            self.values["configuration_indices"] = None
+            ui.notify("Configuration assignment released for the new repeat search.", type="info")
+        self.mark_stale()
+        self.build_controls()
 
     def mark_stale(self):
         if self.result:
@@ -1443,6 +1485,10 @@ class DynamicalWorkspace:
         if event.value not in self.simulator.library.definitions:
             return
         self.values["source"] = self.make_source(self.simulator.library.get(event.value))
+        if self.values.get("configuration_indices") is not None:
+            self.values["configuration_indices"] = None
+            self.build_controls()
+            ui.notify("Configuration assignment released for the new crystal.", type="info")
         self.mark_stale()
         self.specimen_info.set_text(f"{event.value}: specimen preparation pending")
 
@@ -1474,17 +1520,32 @@ class DynamicalWorkspace:
             ui.upload(label="Choose a .cif file", on_upload=self.import_cif, auto_upload=True, max_file_size=25_000_000).props('accept=".cif"').classes("w-full")
             ui.button("Cancel", on_click=self.cif_dialog.close).props("flat")
         with ui.dialog() as self.project_dialog, ui.card().classes("w-96 max-w-full"):
-            ui.label("Open SAED project").classes("text-lg")
+            ui.label("Open SAED project or job").classes("text-lg")
             self.project_upload = ui.upload(on_upload=self.import_project, auto_upload=True,
                 max_file_size=project_import_limit_bytes(), on_rejected=self.project_upload_rejected
-                ).props('accept=".zip,.saed"').classes("w-full")
+                ).props('accept=".zip,.saed,.json"').classes("w-full")
             ui.button("Cancel", on_click=self.project_dialog.close).props("flat")
         with ui.dialog() as self.job_export_dialog, ui.card().classes("w-[480px] max-w-full"):
             ui.label("Export simulation job").classes("text-lg")
             self.job_export_name = ui.input("Job name").props("outlined dense").classes("w-full")
+            self.job_master = ui.checkbox("Master-seed configuration checkpoints", value=False).tooltip(
+                "Assign fixed configuration IDs, save each completed configuration in batch, and resume with --resume. "
+                "Available for multislice thermal or chemical disorder ensembles.")
+            with ui.row().classes("w-full items-start gap-3") as self.job_master_fields:
+                self.job_master_seed = ui.number("Master seed", value=42, min=0, max=2**31-1, step=1,
+                    format="%d").props("outlined dense").classes("flex-1 min-w-0")
+                self.job_groups = ui.number("Job groups / computers", value=1, min=1,
+                    max=backend.MAX_CONFIGURATIONS, step=1, format="%d").props("outlined dense").classes("flex-1 min-w-0").tooltip(
+                    "One group saves one JSON job. Multiple groups download a ZIP of JSON jobs with non-overlapping configuration IDs.")
+            self.job_master_fields.bind_visibility_from(self.job_master, "value")
+            self.job_group_sizes = ui.input("Configurations per group (optional)", placeholder="12, 3, 1",
+                on_change=lambda _: self.update_job_allocation()).props("outlined dense").classes("w-full").tooltip(
+                    "Comma-separated configuration counts, one per group. Counts must add up to the available configurations. "
+                    "Leave blank to divide evenly using Job groups / computers.")
+            self.job_group_sizes.bind_visibility_from(self.job_master, "value")
             with ui.row().classes("w-full justify-end"):
                 ui.button("Cancel", on_click=self.job_export_dialog.close).props("flat")
-                ui.button("Save job", icon="save", on_click=self.export_job)
+                self.save_job_button = ui.button("Save job", icon="save", on_click=self.export_job)
         with ui.dialog() as self.export_dialog, ui.card().classes("w-[480px] max-w-full"):
             ui.label("Export result").classes("text-lg")
             with ui.column().classes("w-full gap-4") as self.export_fields:
@@ -1592,10 +1653,11 @@ Calculate dynamical electron diffraction using abTEM. Both methods include repea
 5. Use **Export result** for images or numerical data. Save the experiment with results, or enable automatic saving, to retain a completed calculation.
 
 ### Headless batch calculations
-- **Export job** saves the current structure and simulation settings without running a calculation. Export one job for each desired experiment.
+- **Export job** saves the current structure and simulation settings without running diffraction. Automatic Repeat X/Y choices are resolved locally and locked, including each rotation orientation; matching Prepare/Run choices are reused. Changed inputs require a fresh local search before export.
+- Batch workers recheck their resource budgets but never resize a locked specimen. Insufficient resources fail that job; adjust workers or budgets, or explicitly change the experiment.
 - Run these files sequentially with `python CrysDiS_batch.py jobs --output results` in a Python environment containing the project dependencies. The runner prompts once for CPU workers and memory, then uses a separate process for each job without a browser or specimen rendering.
 - Successful calculations are saved as `.saed.zip` projects. Failed jobs are logged and skipped; scientific tolerances are not relaxed. `--resume` skips verified completed results.
-- Use **Open** to analyze saved results. Archive and expanded-array sizes are checked automatically against available memory, including hosting limits. Loading and plotting need additional RAM; specimen reconstruction waits until a preview is requested.
+- Use **Open** for saved results or a `.saed-job.json` to restore simulation controls without running it. Locked rotation repeats appear in the Calculation table; **Edit repeats** releases the plan, or enable Auto square-pixel search to choose again. Archive and expanded-array sizes are checked automatically against available memory, including hosting limits. Loading and plotting need additional RAM; specimen reconstruction waits until a preview is requested.
 
 ### Simulation methods
 - **Multislice:** propagates a plane wave through a finite-thickness, laterally periodic slab. Frozen phonons and sampled chemical configurations are averaged as **intensities**, not amplitudes. Cell orthogonalization never silently applies an appreciable affine adjustment.
@@ -1692,6 +1754,7 @@ The diffraction summary reports the actual saved image dimensions, total pixels 
 - **Approximate targets:** integer-cell tiling and resource limits may prevent a close match. A target is considered reached when both dimensions are within 5%. Odd grid dimensions keep the direct beam centered, so a 128 x 128 target may yield 129 x 129. A shortfall does not necessarily mean memory ran out.
 - **Limits:** FFT grid edge, memory budget, atom cap, up to 4096 repeats per axis, and the conservative square semi-angle. Large targets can require far more atoms and RAM. The FFT grid edge limit defaults to 4096 and can be explicitly raised to 16384.
 - **Prepare report:** chosen repeats, estimated detector dimensions and total pixels at the selected semi-angle, aspect ratio and workspace. Each rotation orientation is searched separately. Manual Repeat x/y are retained for when search is disabled.
+- **Manual repeats:** Repeat X and Y accept 1 to 100. The automatic search retains its separate 4096-repeat bound; exported choices above 100 can be inspected and run as locked repeats.
 - **Shortfall diagnosis:** Job log compares the selected image with a target-oriented tiling, listing its atom count, FFT dimensions, memory estimate at the current worker count and with one worker, and the limits it exceeds. This estimate does not allocate the larger slab or change settings. The diagnosis is retained in saved results.
 - **Workspace estimate:** `Nx Ny x complex bytes x 16 x workers`, plus two detector-output buffers across saved frames. Complex bytes are 16 in 64-bit mode and 8 in 32-bit mode. The factor 16 is a CrysDiS working-array allowance, not an exact abTEM allocation count. Doubling workers doubles the estimated workspace, not necessarily actual total RAM or speed. Atom arrays, potential storage and browser overhead are additional.
 
@@ -1728,19 +1791,24 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
 
     def project_upload_rejected(self, _event):
         limit = self.project_upload.props["max-file-size"] / 1024**2
-        ui.notify(f"Choose a SAED ZIP smaller than the current automatic safety limit ({limit:.0f} MB). "
+        ui.notify(f"Choose a SAED ZIP or job JSON smaller than the current automatic safety limit ({limit:.0f} MB). "
                   "Free memory or open the project on a machine with more available RAM.", type="warning")
 
     async def import_project(self, event):
         try:
-            if self.job:
+            if self.job or self.exporting:
                 raise ValueError("Cancel the current job before opening a project.")
-            limit = project_import_limit_bytes()
+            is_job = str(getattr(event.file, "name", "")).lower().endswith(".json")
+            limit = min(project_import_limit_bytes(), backend.MAX_PROJECT_BYTES) if is_job else project_import_limit_bytes()
             if event.file.size() > limit:
                 raise ValueError(f"Project exceeds the current automatic import limit ({limit / 1024**2:.0f} MB). "
                                  "Free memory or use a machine with more available RAM.")
-            spec, result = await asyncio.to_thread(backend.read_project, await event.file.read(),
-                                                   max_bytes=limit)
+            data = await event.file.read()
+            if is_job:
+                name, spec = await asyncio.to_thread(backend.read_job, data)
+                result = None
+            else:
+                spec, result = await asyncio.to_thread(backend.read_project, data, max_bytes=limit)
             self.values = asdict(spec)
             self.specimen_preview_mode = None
             self.approved_preview_atoms = 0
@@ -1754,7 +1822,9 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                 self.mark_stale() if asdict(spec) != result[0]["spec"] else None
             else:
                 self.clear_result()
-                self.status.set_text("Project loaded")
+                self.status.set_text(f"Job loaded: {name}" if is_job else "Project loaded")
+                if is_job and spec.repeat_plan:
+                    self.sections["Calculation"].set_value(True)
         except Exception as exc:
             ui.notify(f"Cannot open project: {exc}", type="negative")
 
@@ -3004,18 +3074,80 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
     def open_job_export(self):
         self.job_export_name.set_value("_".join((self.values["source"].get("name", "saed"),
                                                 str(self.values["method"]), str(self.values["experiment"]))))
+        eligible = self.values["method"] == "multislice" and (self.values["thermal"] or any(
+            abs(site.get("occupancy", 1.) - 1.) > 1e-6 for site in self.values["source"].get("sites", [])))
+        self.job_master.set_enabled(eligible)
+        self.job_master.set_value(eligible and self.values.get("configuration_indices") is not None)
+        self.job_master_seed.set_value(self.values["seed"])
+        self.job_groups.set_value(1)
+        self.job_groups.max = len(self.values.get("configuration_indices") or range(int(self.values["configurations"])))
+        self.job_group_sizes.set_value("")
+        self.update_job_allocation()
         self.job_export_dialog.open()
 
+    def job_allocation_sizes(self):
+        text = str(self.job_group_sizes.value or "").strip()
+        if not text:
+            return None
+        try:
+            return json.loads(f"[{text}]")
+        except ValueError as exc:
+            raise ValueError("Enter comma-separated configuration counts, for example 12, 3, 1.") from exc
+
+    def update_job_allocation(self):
+        self.job_groups.set_enabled(not str(self.job_group_sizes.value or "").strip())
+        try:
+            sizes = self.job_allocation_sizes()
+        except ValueError:
+            return  # Incomplete typing is validated only when Save job is pressed.
+        if sizes is not None and 1 <= len(sizes) <= self.job_groups.max:
+            self.job_groups.set_value(len(sizes))
+
     async def export_job(self):
+        if self.job or self.exporting:
+            ui.notify("Wait for the current calculation or export to finish first.", type="warning")
+            return
         try:
             spec = self.spec()
             name = str(self.job_export_name.value or "").strip()
             if not name or len(name) > 500:
                 raise ValueError("Enter a job name with 1 to 500 characters.")
-            await self.deliver(backend.job_bytes(spec, name), self.safe_name(name) + ".saed-job.json")
+            self.exporting = True
+            self.save_job_button.disable()
+            self.save_job_button.props("loading")
+            prepared = [self.result[0] if self.result else None, self.preview_meta]
+            if self.job_master.value:
+                sizes = self.job_allocation_sizes()
+                groups = float(self.job_groups.value or 0)
+                if sizes is None and not groups.is_integer():
+                    raise ValueError("Job groups must be a whole number.")
+                spec.seed = self.job_master_seed.value
+                spec.validate()
+                jobs = await asyncio.to_thread(backend.configuration_job_groups, spec,
+                    int(groups) if sizes is None else 1, group_sizes=sizes, prepared=prepared)
+                if len(jobs) == 1:
+                    data = backend.job_bytes(jobs[0], name)
+                    filename = self.safe_name(name) + ".saed-job.json"
+                else:
+                    output = io.BytesIO()
+                    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                        for index, job in enumerate(jobs, 1):
+                            group_name = f"{name[:485]}_group_{index:03d}"
+                            archive.writestr(f"{self.safe_name(name)}_group_{index:03d}.saed-job.json",
+                                             backend.job_bytes(job, group_name))
+                    data, filename = output.getvalue(), self.safe_name(name) + "_jobs.zip"
+            else:
+                spec.configuration_indices = None
+                data = await asyncio.to_thread(backend.job_bytes, spec, name, prepared=prepared)
+                filename = self.safe_name(name) + ".saed-job.json"
+            await self.deliver(data, filename)
             self.job_export_dialog.close()
         except Exception as exc:
             ui.notify(f"Cannot export job: {exc}", type="negative")
+        finally:
+            self.exporting = False
+            self.save_job_button.enable()
+            self.save_job_button.props(remove="loading")
 
     def check_export_cancelled(self):
         if self.export_cancelled:

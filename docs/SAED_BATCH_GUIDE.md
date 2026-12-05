@@ -5,10 +5,66 @@ Use CrysDiS to design experiments, calculate them on another computer without Ni
 ## Export Jobs
 
 1. In **Dynamical SAED**, select the crystal and set **Specimen & beam**, **Experiment**, **Calculation**, and **Thermal & site disorder**.
-2. Click **Export job**, enter a unique descriptive name, and save the `.saed-job.json` file. Prepare and Run are not required.
+2. Click **Export job**, enter a unique descriptive name, and save the `.saed-job.json` file. Prepare and Run are not required. With Auto square-pixel search, export resolves repeats locally without allocating the full slab or running diffraction; matching Prepare/Run results are reused.
 3. Repeat for each experiment. Put the files into a folder such as `jobs`. Prefix filenames with `001_`, `002_`, etc. to choose their order.
 
 Each job includes the structure, occupancies, random seed and calculation settings. The batch computer does not need the original CIF or your crystal library. Export uses the current inputs, not the settings of a previously calculated result. JSON files contain data, not executable Python.
+
+**Fixed tiling:** exported auto-search jobs contain `auto_square_pixels: false`, actual `repeat_x`/`repeat_y`, and a `repeat_plan` with one pair per rotation orientation (one pair for other experiments). The ordinary repeat fields show the first orientation. Batch resources are checked again, but the worker never searches again or silently shrinks the specimen. An insufficient budget fails that job and proceeds to the next; reduce workers or supply an appropriate memory budget to keep the intended geometry.
+
+Use the updated batch runner for these version-2 jobs. Older runners reject them rather than reinterpret them. Old jobs and project ZIPs with auto-search still enabled retain their old behavior and print a warning; re-export them to lock the repeats. Library versions can still affect orthogonal-cell preparation, so use the same CrysDiS/abTEM versions on both machines.
+
+**Inspect jobs:** use **Dynamical SAED > Open** to load a `.saed-job.json` into all simulation controls without starting a calculation. The Calculation menu shows locked repeats and, for rotation series, a per-angle table. **Edit repeats** releases the plan for manual editing; checking Auto square-pixel search requests a new local search. Editing the rotation schedule also releases the plan with a notification. Manual repeats support 1 to 100; previously automatic choices above 100 remain supported as locked plans and offer **New search** instead of manual editing.
+
+## Configuration Checkpoints and Multiple Computers
+
+This optional workflow is for **multislice** with thermal displacements and/or mixed or partial occupancies. Bloch waves uses an averaged periodic potential, not independent configurations. An ordered specimen with thermal displacements disabled needs only one ordinary calculation.
+
+1. Set **Configurations** to the total ensemble size, for example 16.
+2. In **Export job**, enable **Master-seed configuration checkpoints**. Set **Master seed** (42 is fine).
+3. Set **Job groups / computers** for an even split, or enter custom counts in **Configurations per group (optional)**, such as `12, 3, 1`. Custom counts determine the group count automatically and must be positive whole numbers adding up to the available configurations. Leave the field blank to return to an even split. A single group produces one JSON job; multiple groups produce a ZIP containing separate `.saed-job.json` files. Extract this ZIP before running jobs.
+4. Give each computer different group files. For 16 configurations, `12, 3, 1` assigns IDs 1-12 to group 1, 13-15 to group 2 and 16 to group 3. An even four-group split assigns IDs 1-4, 5-8, 9-12 and 13-16. A computer can run several group files sequentially.
+5. Run with `--resume` from the first invocation, keeping the same output folder on subsequent invocations:
+
+```bash
+python CrysDiS_batch.py experiment_group_001.saed-job.json --output results-A --workers 4 --memory-mb 8192 --resume
+```
+
+The JSON includes the source crystal, sampling, geometry inputs, locked Repeat X/Y plan, master seed, total configuration count, and assigned `configuration_indices` (zero-based in JSON; one-based in the interface/log). Opening a group JSON in CrysDiS restores the controls and shows its assigned IDs under **Thermal & site disorder**. **All configurations** explicitly releases an imported assignment. Exporting an already assigned group splits only those IDs, not the whole ensemble.
+
+**Reassigning work:** group files are not tied to a particular computer. If computer C cannot complete its one-configuration job, stop that run and give the same JSON to A or B; do not change the seed or configuration ID. For a partly completed larger group, transfer its output/checkpoints folder too and use `--resume` with that transferred output folder. Keep only one checkpoint per global ID when merging. To split an imported group further, enter counts totaling that group's assigned count, not the original ensemble size.
+
+Random streams are derived from `(master seed, global configuration index)`, with separate chemistry and thermal streams. IDs never restart at zero on another computer. Keep the same master seed and matching CrysDiS/abTEM/ASE/NumPy/SciPy versions everywhere; do **not** manually change the seed of each group. Different CPU/memory budgets are allowed. Each machine rechecks its capacity, but will fail rather than silently change locked tiling or scientific settings.
+
+### What Is Saved
+
+Each completed configuration is immediately committed as
+`results-A/checkpoints/<experiment-and-assignment-id>/config_0001.saed-config.zip`.
+These checksummed, compressed checkpoints contain raw detector and indexed intensities, numerical coordinates and compact repeating-cell metadata. No images, 3D scenes or full-slab preview arrays are generated. Configuration 1 also contains the representative static potential; this is not an ensemble-averaged potential.
+
+For a thickness, rotation or precession experiment, one checkpoint contains the **entire series for one configuration**. An interruption halfway through that configuration reruns that configuration's series, not earlier completed configurations. `--resume` verifies completed checkpoints and computes only missing ones. Invalid checksums or incompatible versions are reported, never silently used. Incomplete temporary files are not counted as completed checkpoints. Run only one process per assignment/output folder at a time.
+
+When a group finishes, its normal `.saed.zip` contains that group's average. Partial groups are clearly marked as, for example, 4/16 configurations. A one-group job automatically produces the complete final result. Ordinary jobs with the checkbox off retain their previous whole-job resume behavior.
+
+### Merge All Computers' Checkpoints
+
+Copy each computer's **checkpoints folder** into a separate directory on one machine. Do not combine only the group-average `.saed.zip` files. Then run:
+
+```bash
+python CrysDiS_batch.py --merge-checkpoints results-A/checkpoints results-B/checkpoints results-C/checkpoints results-D/checkpoints --output combined.saed.zip
+```
+
+The rebuilt packaged launcher accepts the same commands, without a separate Python installation:
+
+```bash
+./run_CrysDiS_batch.sh --merge-checkpoints results-A/checkpoints results-B/checkpoints --output combined.saed.zip
+```
+
+The merge requires every configuration ID exactly once. Duplicate IDs, missing configurations, altered files, different experiment/master-seed settings, software versions or incompatible grids are rejected. It averages **raw intensities with equal weight per configuration**, so unequal group sizes introduce no weighting error. Display contrast, normalization and Gaussian blur are not averaged. It streams checkpoints one at a time, retaining an average and the current configuration rather than all N arrays. Open `combined.saed.zip` through **Dynamical SAED > Open** as usual.
+
+Checkpointing improves recovery and distribution; it is not guaranteed to make a single computer faster or dramatically reduce peak RAM. The original backend already averaged configurations incrementally. A full slab and one configuration's calculation workspace must still fit, preparation is repeated for each configuration, and checkpoint compression/readback adds disk work. Leave disk space for one numerical result per configuration, the final result and temporary files. Grouping does not bypass affine tolerances, FFT/atom caps or memory checks. After a job fails, completed checkpoints remain and the batch proceeds to the next job.
+
+Version-3 jobs require the updated runner. Existing packaged releases must be rebuilt to include this functionality; copying only JSON files into an older release does not update its code.
 
 ## Set Up the Calculation Computer
 
@@ -82,7 +138,7 @@ The preparation cap is 100,000,000 atomic sites, including repeats before the th
 
 ## Saved Results and Failures
 
-Each successful job writes a separate `.saed.zip`, including input settings, software versions, raw detector/indexed arrays, potential data when available, specimen geometry and actual runtime resources. No preview images or 3D scenes are rendered during calculation. Multislice single patterns and thickness/rotation series store their prepared repeating cells and frame descriptors rather than millions of redundant preview coordinates; CrysDiS reconstructs these slabs only after you request a preview. Multislice precession retains its existing full-slab coordinate metadata, so large precession archives can still be sizable.
+Each successful job writes a separate `.saed.zip`, including input settings, software versions, raw detector/indexed arrays, potential data when available, specimen geometry and actual runtime resources. No preview images or 3D scenes are rendered during calculation. Multislice single patterns and thickness/rotation series store their prepared repeating cells and frame descriptors rather than millions of redundant preview coordinates; CrysDiS reconstructs these slabs only after you request a preview. Ordinary multislice precession retains its existing full-slab coordinate metadata, so large precession archives can still be sizable. Configuration-checkpoint jobs use compact repeating-cell metadata for precession too.
 
 Files use the job name and a short settings/backend fingerprint. Existing results are not overwritten. Archives are written atomically: only complete archives receive their final filename. Keep adequate disk space for temporary arrays as well as results.
 
@@ -98,4 +154,4 @@ Resume identifies a job by its complete settings, name, resource-selection polic
 
 Open the resulting `.saed.zip` in CrysDiS using **Dynamical SAED > Open**. Diffraction views, reflections, curves, exports and specimen previews use the normal analysis workspace. Multislice projects open in **Detector pixels**. The import safety allowance is automatic: about 50% of available RAM, respecting Linux hosting/container limits, with a 16 GB ceiling and a 1 GB fallback when memory information is unavailable. This bounds archive and expanded numerical data, not total application memory. Loading and plotting may need several times that space; the check cannot guarantee that every large project will fit. If a project is refused, free memory or open it on a larger-memory machine. No manual expanded-size field is needed.
 
-The runner calls the same simulation backend as the GUI. Display contrast, blur and colors do not change calculated intensities. Numerical roundoff can vary across library versions and hardware. The original GUI compute settings stay in the saved experiment; actual batch resources are recorded separately. Changing the memory/worker budget can change the permitted tiling selected by **Auto square-pixel search**. For strict comparisons, fix Repeat X/Y and use the same scientific parameters, seed and software versions.
+The runner calls the same simulation backend as the GUI. Display contrast, blur and colors do not change calculated intensities. Numerical roundoff can vary across library versions and hardware. The original GUI compute settings stay in the saved experiment; actual batch resources are recorded separately. Exported locked repeat plans stay unchanged across different memory/worker budgets; legacy unresolved auto-search jobs may choose different tilings. For strict comparisons, also use the same scientific parameters, seed and software versions.
