@@ -2637,7 +2637,11 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         self.reflections.set_options(options, value=initial)
         self.export_name.set_value(self.safe_name(meta["spec"]["source"]["name"]) + "_saed")
         self.export_button.enable()
-        self.result_badge.set_text(f"{meta['method'].capitalize()} | {len(meta['frames'])} frame(s)")
+        badge = f"{meta['method'].capitalize()} | {len(meta['frames'])} frame(s)"
+        ensemble = meta.get("configuration_ensemble", {})
+        if ensemble and not ensemble.get("complete", True):
+            badge += f" | Partial: {ensemble['completed']}/{ensemble['requested']} configurations"
+        self.result_badge.set_text(badge)
         self.status.set_text(f"Complete in {meta.get('elapsed_seconds',0):g} s")
         self.refreshing = False
         self.render_result()

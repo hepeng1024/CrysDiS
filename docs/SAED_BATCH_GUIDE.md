@@ -60,7 +60,21 @@ The rebuilt packaged launcher accepts the same commands, without a separate Pyth
 ./run_CrysDiS_batch.sh --merge-checkpoints results-A/checkpoints results-B/checkpoints --output combined.saed.zip
 ```
 
-The merge requires every configuration ID exactly once. Duplicate IDs, missing configurations, altered files, different experiment/master-seed settings, software versions or incompatible grids are rejected. It averages **raw intensities with equal weight per configuration**, so unequal group sizes introduce no weighting error. Display contrast, normalization and Gaussian blur are not averaged. It streams checkpoints one at a time, retaining an average and the current configuration rather than all N arrays. Open `combined.saed.zip` through **Dynamical SAED > Open** as usual.
+By default, the merge requires every configuration ID exactly once. Duplicate IDs, missing configurations, altered files, different experiment/master-seed settings, software versions or incompatible grids are rejected. It averages **raw intensities with equal weight per configuration**, so unequal group sizes introduce no weighting error. Display contrast, normalization and Gaussian blur are not averaged. It streams checkpoints one at a time, retaining an average and the current configuration rather than all N arrays. Open `combined.saed.zip` through **Dynamical SAED > Open** as usual.
+
+### Inspect Results Before All Configurations Finish
+
+Add `--allow-partial` to merge the completed checkpoints while other configurations are still running:
+
+```bash
+python CrysDiS_batch.py --merge-checkpoints results-A/checkpoints results-B/checkpoints --allow-partial --output partial.saed.zip
+```
+
+The updated packaged launcher accepts the same option in place of `python CrysDiS_batch.py`. This option requires `--merge-checkpoints` and does not change how calculations or `--resume` work.
+
+The command collects the completed checkpoint filenames at the start and averages only those configurations. For example, 12 completed configurations from a planned 16 produce a clearly marked **12/16 partial ensemble**, divided by 12, not 16. Open the resulting `.saed.zip` normally in CrysDiS. Temporary files from unfinished configurations are ignored; the merge does not alter checkpoints or interrupt workers. It needs extra memory and CPU while reading and averaging results, so use another computer if the calculation machine is already near its resource limits.
+
+At least one valid checkpoint is required. Duplicate IDs, corruption, mismatched settings, library versions and incompatible grids are still rejected. If configuration 1 is not included, the partial result has no representative Potential plot. Once all configurations finish, merge all checkpoints again without `--allow-partial`, using a new output filename. Existing result files are never overwritten.
 
 Checkpointing improves recovery and distribution; it is not guaranteed to make a single computer faster or dramatically reduce peak RAM. The original backend already averaged configurations incrementally. A full slab and one configuration's calculation workspace must still fit, preparation is repeated for each configuration, and checkpoint compression/readback adds disk work. Leave disk space for one numerical result per configuration, the final result and temporary files. Grouping does not bypass affine tolerances, FFT/atom caps or memory checks. After a job fails, completed checkpoints remain and the batch proceeds to the next job.
 

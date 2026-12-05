@@ -566,9 +566,13 @@ def run_queue(argv=None):
     parser.add_argument("--memory-mb", help="Budget in MB, auto (75%% available RAM), or unlimited; prompts once")
     parser.add_argument("--resume", action="store_true", help="Reuse verified configuration checkpoints and matching successful jobs")
     parser.add_argument("--merge-checkpoints", nargs="+", metavar="PATH", help="Merge checkpoint files/folders into one complete .saed.zip")
+    parser.add_argument("--allow-partial", action="store_true",
+                        help="With --merge-checkpoints, average completed configurations even when some are missing")
     parser.add_argument("--timeout-hours", type=float, default=0., help="Per-job timeout; 0 means no timeout")
     parser.add_argument("--dry-run", action="store_true", help="Validate/list jobs without calculating")
     args = parser.parse_args(argv)
+    if args.allow_partial and not args.merge_checkpoints:
+        parser.error("--allow-partial requires --merge-checkpoints.")
     if args.merge_checkpoints:
         if args.inputs or args.dry_run or args.resume:
             parser.error("Use --merge-checkpoints separately from job inputs, --dry-run and --resume.")
@@ -583,7 +587,7 @@ def run_queue(argv=None):
             if destination.exists():
                 raise FileExistsError(f"Refusing to replace existing result: {destination}")
             started = time.monotonic()
-            spec, meta, arrays = merge_checkpoints(paths, report=lambda stage, p: print(
+            spec, meta, arrays = merge_checkpoints(paths, require_complete=not args.allow_partial, report=lambda stage, p: print(
                 f"{progress_bar(p)} {stage}", flush=True))
             destination.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".crysdis-merge-", dir=destination.parent) as temporary:
@@ -593,7 +597,10 @@ def run_queue(argv=None):
                 np.savez_compressed(folder / "arrays.npz", **arrays)
                 del arrays
                 backend.autosave_project(folder, destination, spec)
-            print(f"Saved {destination}\nMerge time: {format_elapsed(time.monotonic() - started)}", flush=True)
+            ensemble = meta["configuration_ensemble"]
+            label = "Complete ensemble" if ensemble["complete"] else "PARTIAL ensemble"
+            print(f"{label}: {ensemble['completed']}/{ensemble['requested']} configurations averaged.\n"
+                  f"Saved {destination}\nMerge time: {format_elapsed(time.monotonic() - started)}", flush=True)
             return 0
         except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
             print(f"MERGE FAILED: {exc}", file=sys.stderr)
