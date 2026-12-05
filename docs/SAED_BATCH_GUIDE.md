@@ -23,11 +23,11 @@ This optional workflow is for **multislice** with thermal displacements and/or m
 1. Set **Configurations** to the total ensemble size, for example 16.
 2. In **Export job**, enable **Master-seed configuration checkpoints**. Set **Master seed** (42 is fine).
 3. Set **Job groups / computers** for an even split, or enter custom counts in **Configurations per group (optional)**, such as `12, 3, 1`. Custom counts determine the group count automatically and must be positive whole numbers adding up to the available configurations. Leave the field blank to return to an even split. A single group produces one JSON job; multiple groups produce a ZIP containing separate `.saed-job.json` files. Extract this ZIP before running jobs.
-4. Give each computer different group files. For 16 configurations, `12, 3, 1` assigns IDs 1-12 to group 1, 13-15 to group 2 and 16 to group 3. An even four-group split assigns IDs 1-4, 5-8, 9-12 and 13-16. A computer can run several group files sequentially.
+4. Give each computer different group files. For 16 configurations, `12, 3, 1` assigns IDs 1-12 to group 1, 13-15 to group 2 and 16 to group 3. Filenames include each group's configuration count, for example `experiment_group_001_12configs.saed-job.json`. An even four-group split assigns IDs 1-4, 5-8, 9-12 and 13-16. A computer can run several group files sequentially.
 5. Run with `--resume` from the first invocation, keeping the same output folder on subsequent invocations:
 
 ```bash
-python CrysDiS_batch.py experiment_group_001.saed-job.json --output results-A --workers 4 --memory-mb 8192 --resume
+python CrysDiS_batch.py experiment_group_001_12configs.saed-job.json --output results-A --workers 4 --memory-mb 8192 --resume
 ```
 
 The JSON includes the source crystal, sampling, geometry inputs, locked Repeat X/Y plan, master seed, total configuration count, and assigned `configuration_indices` (zero-based in JSON; one-based in the interface/log). Opening a group JSON in CrysDiS restores the controls and shows its assigned IDs under **Thermal & site disorder**. **All configurations** explicitly releases an imported assignment. Exporting an already assigned group splits only those IDs, not the whole ensemble.

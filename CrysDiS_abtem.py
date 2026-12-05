@@ -3133,7 +3133,7 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
                         for index, job in enumerate(jobs, 1):
                             group_name = f"{name[:485]}_group_{index:03d}"
-                            archive.writestr(f"{self.safe_name(name)}_group_{index:03d}.saed-job.json",
+                            archive.writestr(f"{self.safe_name(name)}_group_{index:03d}_{len(job.configuration_indices)}configs.saed-job.json",
                                              backend.job_bytes(job, group_name))
                     data, filename = output.getvalue(), self.safe_name(name) + "_jobs.zip"
             else:
