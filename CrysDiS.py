@@ -274,15 +274,17 @@ SIMULATION_METHOD_EWALD = "Ewald Sphere Kinematic"
 SIMULATION_METHOD_PYMATGEN = "Pymatgen TEMCalculator"
 SIMULATION_METHODS = (SIMULATION_METHOD_EWALD, SIMULATION_METHOD_PYMATGEN)
 SIMULATION_METHOD = SIMULATION_METHOD_PYMATGEN
-DEFAULT_VOLTAGE_KV = 500.0
+DEFAULT_VOLTAGE_KV = 300.0
 DEFAULT_THICKNESS_NM = 30.0
 DEFAULT_MAX_HKL = 7
 DEFAULT_ZONE_AXIS_SEARCH_MAX = 18
 _ZONE_AXIS_CANDIDATE_CACHE: dict[tuple[tuple[float, ...], int], tuple[np.ndarray, np.ndarray]] = {}
-DEFAULT_CAMERA_LENGTH_MM = 200.0
+DEFAULT_CAMERA_LENGTH_MM = 150.0
 DIFFRACTION_BASE_LIMIT_NM_INV = 16.0
-DEFAULT_SPOT_INTENSITY_THRESHOLD = 1e-4
+DEFAULT_SPOT_INTENSITY_THRESHOLD = 1e-7
 MIN_SPOT_INTENSITY_THRESHOLD = 1e-10
+# Display-only tolerance for normalized kinematic intensities, not a physical zero test.
+KINEMATIC_HISTOGRAM_ZERO_TOLERANCE = 1e-15
 DEFAULT_SPOT_SIZE_SCALING = 0.3
 DEFAULT_INTENSITY_COMPRESSION_FACTOR = 100.0
 BASE_DIFFRACTION_MARKER_SIZE = 5.0
@@ -750,6 +752,15 @@ class PanelDiffractionSettings:
     size_scaling: float | None = None
     uniform_brightness: bool | None = None
     show_direct_beam: bool = True
+    contrast_mode: str = "histogram"
+    contrast_scale: str = "log"
+    contrast_auto: bool = True
+    contrast_min: float = 0.0
+    contrast_max: float = 1.0
+    histogram_log_x: bool = True
+    histogram_log_y: bool = True
+    histogram_range: tuple[float, float] | None = None
+    auto_color_contrast: bool = True
 
 
 # None means a live global value, also preserving the behavior of older saved views.
@@ -824,8 +835,15 @@ def crystal_text_color(settings: PanelDisplaySettings, color: str, *, preserve_h
     if not settings.backgrounds.automatic_text:
         return color
     background = settings.backgrounds.crystal
+    if not preserve_hue:
+        return contrast_text_color(background)
+    return contrasting_palette_color(color, background)
+
+
+def contrasting_palette_color(color: str, background: str) -> str:
+    """Keep a palette hue while making it readable against the actual background."""
     fallback = contrast_text_color(background)
-    if not preserve_hue or normalized_hex_color(color) is None:
+    if normalized_hex_color(color) is None:
         return fallback
     background_luminance = _color_luminance(background)
 
@@ -849,6 +867,14 @@ def crystal_text_color(settings: PanelDisplaySettings, color: str, *, preserve_h
         else:
             low = amount
     return result
+
+
+def diffraction_contrast_color(color: str, background: str) -> str:
+    """Adjust the HSV value of a chosen color without replacing its hue."""
+    hue, saturation, value = colorsys.rgb_to_hsv(*color_to_rgb(color))
+    value = min(value, .5) if contrast_text_color(background) == "#000000" else max(value, .98)
+    color = "#" + "".join(f"{round(channel * 255):02X}" for channel in colorsys.hsv_to_rgb(hue, saturation, value))
+    return contrasting_palette_color(color, background)
 
 
 def display_annotations(settings: PanelDisplaySettings, backgrounds: PanelBackgrounds | None = None) -> PanelAnnotations:
@@ -1003,11 +1029,16 @@ def display_settings_from_dict(data: dict) -> PanelDisplaySettings:
     for name in ANNOTATION_STYLE_NAMES:
         if name in annotations:
             annotations[name] = AnnotationStyle(**annotations[name])
+    diffraction = data.pop("diffraction", {})
+    # Older saved styles predate Histogram; preserve their original appearance.
+    diffraction.setdefault("contrast_mode", "classic")
     settings = PanelDisplaySettings(
         annotations=PanelAnnotations(**annotations), backgrounds=PanelBackgrounds(**data.pop("backgrounds", {})),
-        diffraction=PanelDiffractionSettings(**data.pop("diffraction", {})),
+        diffraction=PanelDiffractionSettings(**diffraction),
         markers=[CrystalMarker(**marker) for marker in data.pop("markers", [])], **data)
     settings.cells = tuple(settings.cells)
+    if settings.diffraction.histogram_range is not None:
+        settings.diffraction.histogram_range = tuple(settings.diffraction.histogram_range)
     validate_display_settings(settings)
     return settings
 
@@ -1538,6 +1569,24 @@ def make_model(definition: CrystalDefinition) -> CrystalModel:
 def validate_display_settings(settings: PanelDisplaySettings) -> None:
     validate_markers(settings.markers)
     diffraction = settings.diffraction
+    if diffraction.contrast_mode not in {"classic", "histogram"}:
+        raise ValueError("Unknown diffraction contrast mode.")
+    if diffraction.contrast_scale not in {"linear", "log", "sqrt"}:
+        raise ValueError("Unknown diffraction contrast scale.")
+    for name in ("contrast_auto", "histogram_log_x", "histogram_log_y"):
+        if type(getattr(diffraction, name)) is not bool:
+            raise ValueError("Histogram switches must be checked or unchecked.")
+    if type(diffraction.auto_color_contrast) is not bool:
+        raise ValueError("Auto color contrast must be checked or unchecked.")
+    bounds = (diffraction.contrast_min, diffraction.contrast_max)
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in bounds) or not 0 <= bounds[0] <= bounds[1]:
+        raise ValueError("Contrast limits require finite 0 <= minimum <= maximum intensities.")
+    if diffraction.histogram_range is not None:
+        bounds = diffraction.histogram_range
+        if (not isinstance(bounds, (list, tuple)) or len(bounds) != 2
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in bounds)
+                or not 0 <= bounds[0] < bounds[1]):
+            raise ValueError("Histogram zoom requires finite 0 <= minimum < maximum intensities.")
     if diffraction.simulation_method is not None and diffraction.simulation_method not in SIMULATION_METHODS:
         raise ValueError("Unknown diffraction simulation method.")
     for name, label, low, high in (
@@ -1813,12 +1862,12 @@ def integer_zone_axis_from_view(
     return tuple(int(value) for value in axes[best])
 
 
-def zone_axis_label_from_view(
+def zone_axis_match_from_view(
     model: CrystalModel,
     view_vector: np.ndarray,
     max_index: int = DEFAULT_ZONE_AXIS_SEARCH_MAX,
-    use_hex_four_index: bool = False,
-) -> str:
+) -> tuple[tuple[int, int, int], bool]:
+    """Return the signed nearest zone and whether it meets the label tolerance."""
     axis = integer_zone_axis_from_view(model, view_vector, max_index=max_index)
     view = normalize_vector(view_vector)
     axis_vector = normalize_vector(np.array(axis, dtype=float) @ model.lattice)
@@ -1830,7 +1879,17 @@ def zone_axis_label_from_view(
             axis = tuple(-value for value in axis)
         angle = math.degrees(math.acos(min(max(abs(alignment), -1.0), 1.0)))
         approximate = angle > ZONE_AXIS_EXACT_TOL_DEGREES
-    prefix = "~" if approximate else ""
+    return axis, not approximate
+
+
+def zone_axis_label_from_view(
+    model: CrystalModel,
+    view_vector: np.ndarray,
+    max_index: int = DEFAULT_ZONE_AXIS_SEARCH_MAX,
+    use_hex_four_index: bool = False,
+) -> str:
+    axis, exact = zone_axis_match_from_view(model, view_vector, max_index)
+    prefix = "" if exact else "~"
     label_axis: tuple[int, ...] = (
         hcp_three_index_direction_to_four(axis) if use_hex_four_index and is_hexagonal(model.definition) else axis
     )
@@ -5728,17 +5787,18 @@ class PanelController:
         data: list[dict[str, Any]] = []
         if len(spots):
             intensity = spots[:, 2]
+            raw_intensity = self.simulator.diffraction_hover_intensities(intensity, self.state)
             marker_size = self.simulator.diffraction_spot_sizes(intensity, self.state)
             labels = []
             hover_text = []
-            for spot in spots:
+            for spot, raw in zip(spots, raw_intensity):
                 h, k, l = (int(round(value)) for value in spot[3:6])
                 label = diffraction_label_for_hkl(h, k, l, model, self.simulator.use_hex_four_index_basis())
                 labels.append(label)
                 d_nm = plane_spacing_nm_for_hkl(h, k, l, model)
                 d_text = "infinite" if math.isinf(d_nm) else f"{d_nm:.4g} nm"
                 hover_text.append(
-                    f"Index: {label}<br>Relative intensity: {diffraction_intensity_text(float(spot[2]))}<br>d-spacing: {d_text}"
+                    f"Index: {label}<br>Relative intensity: {diffraction_intensity_text(float(raw))}<br>d-spacing: {d_text}"
                 )
             data.append(
                 {
@@ -5751,6 +5811,8 @@ class PanelController:
                     "meta": {"source_panel_id": self.state.panel_id},
                     "marker": {
                         "size": marker_size.tolist(),
+                        # Override Plotly's extra 0.7 bubble opacity; RGBA already encodes intensity.
+                        "opacity": 1,
                         "color": [rgba_css(spot_color, alpha) for alpha in self.simulator.diffraction_spot_opacities(intensity, state=self.state)],
                         "line": {"width": 0},
                     },
@@ -6142,10 +6204,11 @@ class ComboPanelController:
                 continue
             intensity = spots[:, 2]
             spot_color = self.simulator.display_diffraction_color(source, display.backgrounds.diffraction)
+            raw_intensity = self.simulator.diffraction_hover_intensities(intensity, source)
             marker_size = self.simulator.diffraction_spot_sizes(intensity, source)
             labels = []
             hover_text = []
-            for spot in spots:
+            for spot, raw in zip(spots, raw_intensity):
                 h, k, l = (int(round(value)) for value in spot[3:6])
                 label = diffraction_label_for_hkl(h, k, l, model, self.simulator.use_hex_four_index_basis())
                 labels.append(label)
@@ -6153,7 +6216,7 @@ class ComboPanelController:
                 d_text = "infinite" if math.isinf(d_nm) else f"{d_nm:.4g} nm"
                 hover_text.append(
                     f"Source: panel {source.panel_id} - {source.crystal_name}"
-                    f"<br>Index: {label}<br>Relative intensity: {diffraction_intensity_text(float(spot[2]))}<br>d-spacing: {d_text}"
+                    f"<br>Index: {label}<br>Relative intensity: {diffraction_intensity_text(float(raw))}<br>d-spacing: {d_text}"
                 )
             data.append(
                 {
@@ -6166,6 +6229,7 @@ class ComboPanelController:
                     "meta": {"source_panel_id": source.panel_id},
                     "marker": {
                         "size": marker_size.tolist(),
+                        "opacity": 1,
                         "color": [rgba_css(spot_color, alpha) for alpha in self.simulator.diffraction_spot_opacities(intensity, combo=True, state=source)],
                         "line": {"width": 0},
                     },
@@ -6949,8 +7013,8 @@ class DisplaySettingsDialog:
         self.draft = simulator.display_settings_draft(panel_id)
         state = simulator.panel_state_by_id(panel_id) if panel_id is not None else None
         if state is not None and not state.display_inheritance_configured:
-            # Keep backgrounds and diffraction linked initially; preserve saved local overrides.
-            self.draft.inherited.intersection_update({"backgrounds", "diffraction"})
+            # Start with editable local sections; preserve saved inheritance choices.
+            self.draft.inherited.intersection_update({"backgrounds"})
         self.loading = True
         self.busy = False
         self.preview: PanelController | None = None
@@ -6980,6 +7044,10 @@ class DisplaySettingsDialog:
         self.grid_spacing = self.grid_volume = self.grid_extent = self.grid_notice = None
         self.grid_bounds = []
         self.scale_visibility_inputs: dict[str, Any] = {}
+        self.updating_contrast = False
+        self.updating_diffraction_color = False
+        self.histogram_bounds = None
+        self.presented_contrast_values = None
         self.dialog = ui.dialog()
         with self.dialog, ui.card().classes("palette-card" + (" panel-settings-card" if state else "")):
             with ui.row().classes("items-center justify-between full-width"):
@@ -6988,7 +7056,7 @@ class DisplaySettingsDialog:
                 ui.button(icon="close", on_click=self.dialog.close).props("flat round dense").tooltip("Close")
             with ui.element("div").classes("display-settings-body"):
                 if state is not None:
-                    with PanelViewSplitter(50, None, "Resize settings previews and controls", responsive=False).classes(
+                    with PanelViewSplitter(50, None, "Resize settings previews and controls").classes(
                             "panel-settings-body") as self.settings_splitter:
                         with self.settings_splitter.before:
                             self.build_preview()
@@ -7007,7 +7075,9 @@ class DisplaySettingsDialog:
         self.load(self.draft)
         for controls in self.section_controls.values():
             for control in controls:
-                if hasattr(control, "on_value_change"):
+                if hasattr(control, "on_value_change") and control not in (
+                        self.contrast_controls["contrast_min"], self.contrast_controls["contrast_max"],
+                        self.contrast_controls["contrast_auto"]):
                     control.on_value_change(self.schedule_preview)
         self.dialog.on("show", self.initialize_preview)
         self.dialog.on("hide", self.dispose_preview)
@@ -7101,57 +7171,92 @@ class DisplaySettingsDialog:
             self.extend = ui.checkbox("Extend planes and vectors")
             self.extend.tooltip("Clip planes and extend vectors to the displayed block. Otherwise annotations stay inside the original cell.")
             self.section_controls["cells"] = [*self.cells, self.extend]
-        with ui.expansion("Diffraction patterns", icon="scatter_plot").classes("full-width"):
+        with ui.expansion("Diffraction patterns", icon="scatter_plot").classes("full-width") as diffraction_section:
             self.inheritance_control("diffraction", "Use global diffraction settings")
+            self.contrast_controls = {}
+            ui.label("Contrast mode").classes("text-caption")
+            self.contrast_controls["contrast_mode"] = ui.toggle({"classic": "Classic", "histogram": "Histogram"},
+                value=PanelDiffractionSettings().contrast_mode, on_change=self.refresh_enabled).props("no-caps dense")
             with ui.grid(columns=2).classes("full-width gap-3 diffraction-settings-grid"):
                 self.diffraction_parameters = {
                     "simulation_method": ui.select(list(SIMULATION_METHODS), label="Simulation method").props("outlined dense"),
                     "camera_length_mm": ui.number("Camera length", min=1, step=10, suffix="mm").props("outlined dense"),
                     "voltage_kv": ui.number("Voltage", min=1, step=10, suffix="kV").props("outlined dense"),
                     "thickness_nm": ui.number("Thickness", min=.05, step=1, suffix="nm").props("outlined dense"),
-                    "intensity_threshold": ui.input("Spot intensity threshold").props("outlined dense"),
-                    "compression": ui.number("Compression factor", min=0, max=200, step=1).props("outlined dense"),
-                    "size_scaling": ui.number("Spot size scaling effect", min=0, max=1, step=.01).props("outlined dense"),
                 }
-            self.diffraction_parameters["uniform_brightness"] = ui.checkbox("Uniform spot brightness").props("dense")
+                with ui.element("div").classes("full-width") as threshold_help:
+                    self.diffraction_parameters["intensity_threshold"] = ui.input("Spot intensity threshold").props("outlined dense").classes("full-width")
+                with ui.element("div").classes("full-width") as compression_help:
+                    self.diffraction_parameters["compression"] = ui.number("Compression factor", min=0, max=200, step=1).props("outlined dense").classes("full-width")
+                self.diffraction_parameters["size_scaling"] = ui.number("Spot size scaling effect", min=0, max=1, step=.01).props("outlined dense")
+            with ui.element("div") as uniform_help:
+                self.diffraction_parameters["uniform_brightness"] = ui.checkbox("Uniform spot brightness").props("dense")
             self.diffraction_parameters["simulation_method"].on_value_change(self.refresh_enabled)
             self.diffraction_direct_beam = ui.checkbox("Show direct beam (000)", value=True).props("dense")
+            # Disabled controls do not receive hover events; their wrappers do.
+            help_targets = {"intensity_threshold": threshold_help, "compression": compression_help,
+                            "uniform_brightness": uniform_help}
             for name, help_text in {
                 "simulation_method": "Pymatgen uses the nearest integer zone axis; Ewald sphere uses the continuous view and specimen thickness.",
                 "camera_length_mm": "Longer camera lengths spread the pattern. Combo overlays use the global detector geometry for all sources.",
                 "voltage_kv": "Electron accelerating voltage; controls wavelength and diffraction geometry.",
                 "thickness_nm": "Specimen thickness; affects Ewald-sphere intensities, not the Pymatgen method.",
-                "intensity_threshold": "Minimum compressed relative intensity, from 1e-10 to 1. Scientific notation is accepted.",
-                "compression": "Enhances weak relative intensities before threshold filtering, including in uniform-brightness mode. Range: 0 to 200; 0 leaves normalized intensities unchanged. Does not change the scattering calculation.",
-                "size_scaling": "How strongly spot sizes vary with compressed intensity. Zero gives equal sizes; one gives full variation.",
-                "uniform_brightness": "Equal brightness for visible spots. Compression, threshold, and size scaling remain active.",
+                "intensity_threshold": "Minimum compressed relative intensity, from 1e-10 to 1. Scientific notation is accepted. Only allowed in Classic contrast mode",
+                "compression": "Enhances weak relative intensities before threshold filtering, including in uniform-brightness mode. Range: 0 to 200; 0 leaves normalized intensities unchanged. Does not change the scattering calculation. Only allowed in Classic contrast mode",
+                "size_scaling": "How strongly spot sizes vary with intensity (compressed in Classic mode, raw in Histogram mode). Zero gives equal sizes.",
+                "uniform_brightness": "Equal brightness for visible spots. Compression, threshold, and size scaling remain active. Only allowed in Classic contrast mode",
             }.items():
-                with self.diffraction_parameters[name]:
+                with help_targets.get(name, self.diffraction_parameters[name]):
                     ui.tooltip(help_text).props('anchor="bottom left" self="top left" :offset="[0, 8]" delay=300').classes("advanced-tooltip")
             with self.diffraction_direct_beam:
                 ui.tooltip("Hide or show the central beam without changing reflection intensities or their normalization.").props(
                     'anchor="bottom left" self="top left" :offset="[0, 8]" delay=300').classes("advanced-tooltip")
             self.section_controls["diffraction"].extend([*self.diffraction_parameters.values(), self.diffraction_direct_beam])
-            self.diffraction_max_global = None
-            if state is not None:
-                self.diffraction_max_global = ui.checkbox("Use global maximum hkl", on_change=lambda _: self.refresh_enabled())
-                self.section_controls["diffraction"].append(self.diffraction_max_global)
             with ui.grid(columns=2).classes("full-width gap-3 diffraction-settings-grid"):
                 self.diffraction_max_hkl = ui.number("Maximum hkl", min=1, max=30, step=1).props("outlined dense")
-                self.diffraction_max_hkl.tooltip("Maximum reflection order; the global value is shared with Advanced settings.")
+                self.diffraction_max_hkl.tooltip("Maximum reflection order. Follows Advanced settings only while Use global diffraction settings is checked.")
                 self.diffraction_spot_scale = ui.number("Spot size", value=100, min=10, max=300, step=10, suffix="%").props("outlined dense")
                 self.diffraction_spot_opacity = self.opacity_control("Spot opacity", 1.0)
             self.section_controls["diffraction"].extend([self.diffraction_max_hkl, self.diffraction_spot_scale,
                                                         self.diffraction_spot_opacity])
             if state is None:
-                self.crystal_default = ui.checkbox("Crystal default diffraction color", on_change=lambda _: self.refresh_enabled())
+                self.crystal_default = ui.checkbox("Crystal default diffraction color", on_change=self.change_crystal_default_color)
                 self.section_controls["diffraction"].append(self.crystal_default)
             with ui.row().classes("items-center full-width gap-2"):
                 self.diffraction_color = ui.color_input("Diffraction pattern", preview=True).props("outlined dense").classes("panel-diffraction-color")
+                self.diffraction_color.on_value_change(self.change_diffraction_color)
                 self.section_controls["diffraction"].append(self.diffraction_color)
                 if state is not None:
                     reset_color = ui.button(icon="restart_alt", on_click=self.reset_diffraction_color).props("flat round dense").classes("panel-diffraction-reset").tooltip("Reset diffraction color")
                     self.section_controls["diffraction"].append(reset_color)
+                self.diffraction_auto_color = ui.checkbox("Auto color contrast", value=True).props("dense")
+                self.diffraction_auto_color.tooltip("Adapt the chosen color to the panel background while keeping its hue.")
+                self.section_controls["diffraction"].append(self.diffraction_auto_color)
+            from CrysDiS_abtem import IntensityInput
+            with ui.column().classes("full-width gap-2").style("min-width: 0") as self.histogram_controls:
+                self.contrast_controls["contrast_scale"] = ui.select(
+                    {"linear": "Linear", "log": "Logarithmic", "sqrt": "Square root"},
+                    value="log", label="Intensity mapping").props("outlined dense").classes("full-width")
+                self.histogram = ui.plotly({"data": [], "layout": {}, "config": {"displayModeBar": False, "doubleClick": False}}).classes(
+                    "full-width kinematic-histogram").style("height: 250px; min-width: 0")
+                self.histogram.on("plotly_relayout", self.zoom_histogram)
+                self.histogram.on("plotly_doubleclick", self.reset_histogram)
+                with self.contrast_controls["contrast_mode"]:
+                    ui.tooltip("Histogram uses uncompressed relative intensities above 1e-15, including the direct beam. Smaller values are omitted for display only. Drag to set contrast; double-click to restore Auto contrast. Counts are reflections, not detector pixels.").classes("advanced-tooltip")
+                with ui.row().classes("full-width items-center gap-2"):
+                    self.contrast_controls["contrast_auto"] = ui.checkbox("Auto contrast", value=True,
+                        on_change=self.change_auto_contrast).props("dense")
+                    for name, label, value in (("contrast_min", "Minimum intensity", 0.), ("contrast_max", "Maximum intensity", 1.)):
+                        control = IntensityInput(label, value=value, min=0).props("outlined dense").style("width: 145px; max-width: 100%")
+                        control.on("blur", self.edit_contrast_limits)
+                        control.on("keydown.enter", self.edit_contrast_limits)
+                        self.contrast_controls[name] = control
+                with ui.row().classes("full-width gap-2"):
+                    self.contrast_controls["histogram_log_x"] = ui.checkbox("Log intensity axis", value=True).props("dense")
+                    self.contrast_controls["histogram_log_y"] = ui.checkbox("Log counts", value=True).props("dense")
+                self.histogram_note = ui.label("").classes("text-negative text-caption")
+            self.section_controls["diffraction"].extend(self.contrast_controls.values())
+        diffraction_section.move(target_index=0)
         with ui.expansion("Vector/Plane colors", icon="palette").classes("full-width"):
             self.inheritance_control("colors", "Use global colors")
             with ui.row().classes("palette-columns"):
@@ -7519,7 +7624,10 @@ class DisplaySettingsDialog:
                 self.preview_error.set_text(f"Preview unavailable: {exc}")
 
     def schedule_preview(self) -> None:
-        if self.loading or not self.preview_ready or self.preview_closed:
+        if self.loading or self.updating_contrast or self.preview_closed:
+            return
+        self.refresh_histogram()
+        if not self.preview_ready:
             return
         if self.preview_timer is not None:
             self.preview_timer.cancel()
@@ -7721,20 +7829,30 @@ class DisplaySettingsDialog:
             self.background_auto_text.value = settings.backgrounds.automatic_text
         elif section == "diffraction":
             diffraction = settings.diffraction
+            self.updating_contrast = True
+            try:
+                for name, control in self.contrast_controls.items():
+                    control.value = getattr(diffraction, name)
+                self.histogram_bounds = diffraction.histogram_range
+            finally:
+                self.updating_contrast = False
             for name, control in self.diffraction_parameters.items():
                 value = self.simulator.diffraction_parameter(name, diffraction)
                 control.value = f"{value:g}" if name == "intensity_threshold" else value
             self.diffraction_direct_beam.value = diffraction.show_direct_beam
             self.diffraction_max_hkl.value = (self.simulator.current_max_hkl() if diffraction.max_hkl is None else diffraction.max_hkl)
-            if self.diffraction_max_global is not None:
-                self.diffraction_max_global.value = diffraction.max_hkl is None
             self.diffraction_spot_scale.value = 100 * diffraction.spot_scale
             self.diffraction_spot_opacity.value = 100 * diffraction.spot_opacity
-            if self.crystal_default is not None:
-                self.crystal_default.value = self.draft.diffraction_color is None
-            state = self.simulator.panel_state_by_id(self.panel_id) if self.panel_id is not None else None
-            fallback = self.simulator.default_diffraction_color_for_crystal(state.crystal_name if state else "FCC")
-            self.diffraction_color.value = self.draft.diffraction_color or fallback
+            self.updating_diffraction_color = True
+            try:
+                self.diffraction_auto_color.value = diffraction.auto_color_contrast
+                if self.crystal_default is not None:
+                    self.crystal_default.value = self.draft.diffraction_color is None
+                state = self.simulator.panel_state_by_id(self.panel_id) if self.panel_id is not None else None
+                fallback = self.simulator.default_diffraction_color_for_crystal(state.crystal_name if state else "FCC")
+                self.diffraction_color.value = self.draft.diffraction_color or fallback
+            finally:
+                self.updating_diffraction_color = False
         elif section == "colors":
             for attribute, control in self.annotation_inputs.items():
                 control.value = 100 * getattr(settings, attribute)
@@ -7750,20 +7868,175 @@ class DisplaySettingsDialog:
         self.frame_mode.set_enabled("frame" not in self.draft.inherited and self.frame_visible.value)
         use_default = self.crystal_default is not None and self.crystal_default.value
         self.diffraction_color.set_enabled("diffraction" not in self.draft.inherited and not use_default)
-        self.diffraction_max_hkl.set_enabled("diffraction" not in self.draft.inherited and not (
-            self.diffraction_max_global is not None and self.diffraction_max_global.value))
         self.diffraction_parameters["thickness_nm"].set_enabled("diffraction" not in self.draft.inherited and
             self.diffraction_parameters["simulation_method"].value == SIMULATION_METHOD_EWALD)
+        histogram = self.contrast_controls["contrast_mode"].value == "histogram"
+        self.histogram_controls.set_visibility(histogram)
+        for name in ("compression", "intensity_threshold", "uniform_brightness"):
+            self.diffraction_parameters[name].set_enabled("diffraction" not in self.draft.inherited and not histogram)
         for widgets in self.palette_widgets.values():
             for widget, allowed in widgets:
                 widget.set_enabled(allowed and "colors" not in self.draft.inherited)
+
+    def refresh_histogram(self) -> None:
+        if self.loading or self.updating_contrast or self.contrast_controls["contrast_mode"].value != "histogram":
+            return
+        from CrysDiS_abtem import intensity_histogram, intensity_ticks, format_intensity
+        try:
+            draft = self.simulator.validated_display_settings_draft(self.panel_id, self.read())
+            source = (self.preview.state if self.preview is not None else
+                      self.simulator.panel_state_by_id(self.panel_id) if self.panel_id is not None else
+                      next(iter(self.simulator.panel_states), None))
+            if source is None:
+                return
+            state = replace(source, display_settings=draft.display)
+            raw = self.simulator.kinematic_histogram_spots(state)[:, 2]
+            settings = draft.display.diffraction
+            limits = self.simulator.kinematic_contrast_limits(raw, settings)
+            centers, widths, counts, domain = intensity_histogram(raw, settings.histogram_log_x)
+            extent = list(settings.histogram_range or domain)
+            if settings.histogram_log_x and extent[0] <= 0:
+                extent[0] = max(np.nextafter(0., 1.), min(domain[0], extent[1] / 10))
+            ticks = intensity_ticks(*extent, logarithmic=settings.histogram_log_x)
+            if len(ticks.get("tickvals", [])) > 3:
+                indices = np.linspace(0, len(ticks["tickvals"]) - 1, 3, dtype=int)
+                ticks = {**ticks, **{key: [ticks[key][i] for i in indices] for key in ("tickvals", "ticktext")}}
+            axis_range = np.log10(extent).tolist() if settings.histogram_log_x else extent
+        except (TypeError, ValueError, OverflowError) as exc:
+            self.histogram_note.set_text(str(exc))
+            return
+        self.updating_contrast = True
+        try:
+            self.presented_contrast_values = tuple(float(v) for v in limits)
+            for name, value in zip(("contrast_min", "contrast_max"), limits):
+                self.contrast_controls[name].value = float(value)
+        finally:
+            self.updating_contrast = False
+        background = draft.display.backgrounds.diffraction
+        self.histogram_note.set_text("")
+        self.histogram.update_figure({
+            "data": [{"type": "bar", "x": centers.tolist(), "y": counts.tolist(), "width": widths.tolist(),
+                      "customdata": [format_intensity(v) for v in centers], "marker": {"color": self.simulator.theme.primary},
+                      "hovertemplate": "Relative intensity: %{customdata}<br>Reflections: %{y}<extra></extra>"}],
+            "layout": {"title": {"text": f"Panel {source.panel_id} reflection intensities", "font": {"size": 14}},
+                       "paper_bgcolor": background, "plot_bgcolor": background, "font": {"color": contrast_text_color(background)},
+                       "xaxis": {"type": "log" if settings.histogram_log_x else "linear", "range": axis_range,
+                                 "title": {"text": "Relative intensity"}, "tickangle": 0, "tickfont": {"size": 11}, **ticks},
+                       "yaxis": {"title": {"text": "Reflections"}, "type": "log" if settings.histogram_log_y else "linear",
+                                 "fixedrange": True, **({"range": [-.1, max(.3, math.log10(max(int(counts.max(initial=0)), 1)) + .15)],
+                                                        "dtick": 1, "tickformat": ".0f"} if settings.histogram_log_y else {})},
+                       "margin": {"l": 60, "r": 15, "t": 35, "b": 50}, "bargap": 0, "showlegend": False,
+                       "dragmode": "zoom", "uirevision": False},
+            "config": {"displayModeBar": False, "doubleClick": False, "responsive": True, "scrollZoom": False}})
+
+    def reset_histogram(self) -> None:
+        if self.loading or self.updating_contrast or "diffraction" in self.draft.inherited:
+            return
+        self.updating_contrast = True
+        try:
+            self.histogram_bounds = None
+            self.contrast_controls["contrast_auto"].value = True
+            # Discard unfinished/invalid edits before calculating the new extrema.
+            for name, value in zip(("contrast_min", "contrast_max"), self.presented_contrast_values or (0., 1.)):
+                self.contrast_controls[name].value = value
+        finally:
+            self.updating_contrast = False
+        self.schedule_preview()
+
+    def change_auto_contrast(self) -> None:
+        if self.loading or self.updating_contrast:
+            return
+        if self.contrast_controls["contrast_auto"].value:
+            self.reset_histogram()
+        else:
+            # The inputs already contain exact auto extrema. Freeze them, not the histogram zoom.
+            self.schedule_preview()
+
+    def commit_histogram_limits(self, low, high) -> None:
+        if self.loading or self.updating_contrast or "diffraction" in self.draft.inherited:
+            return
+        error = ""
+        try:
+            low, high = float(low), float(high)
+            if not np.isfinite([low, high]).all() or not 0 <= low < high:
+                raise ValueError("Intensity limits require 0 <= minimum < maximum.")
+        except (TypeError, ValueError):
+            error = "Intensity limits require 0 <= minimum < maximum. Previous limits restored."
+            low, high = self.presented_contrast_values or (0., 1.)
+        self.updating_contrast = True
+        try:
+            if not error:
+                self.histogram_bounds = (low, high)
+                self.contrast_controls["contrast_auto"].value = False
+            self.contrast_controls["contrast_min"].value = low
+            self.contrast_controls["contrast_max"].value = high
+        finally:
+            self.updating_contrast = False
+        self.schedule_preview()
+        self.histogram_note.set_text(error)
+
+    def edit_contrast_limits(self) -> None:
+        values = tuple(self.contrast_controls[name].value for name in ("contrast_min", "contrast_max"))
+        if values != self.presented_contrast_values:
+            self.commit_histogram_limits(*values)
+
+    def zoom_histogram(self, event) -> None:
+        if self.loading or self.updating_contrast or "diffraction" in self.draft.inherited:
+            return
+        data = event.args
+        if data.get("xaxis.autorange"):
+            self.reset_histogram()
+            return
+        zoom = data.get("xaxis.range")
+        if zoom is None and all(f"xaxis.range[{i}]" in data for i in (0, 1)):
+            zoom = [data[f"xaxis.range[{i}]"] for i in (0, 1)]
+        if zoom is None:
+            return
+        try:
+            limits = np.asarray(zoom, dtype=float)
+            if limits.shape != (2,) or not np.isfinite(limits).all():
+                self.refresh_histogram()
+                return
+            current = self.histogram.figure.get("layout", {}).get("xaxis", {}).get("range")
+            if current is not None and np.allclose(limits, current, rtol=1e-12, atol=0):
+                return  # Plotly can echo programmatic layout changes.
+            if self.contrast_controls["histogram_log_x"].value:
+                limits = 10. ** np.clip(limits, -300, 300)
+            self.commit_histogram_limits(*np.maximum(limits, 0.))
+        except (TypeError, ValueError):
+            self.refresh_histogram()
+
+    def change_diffraction_color(self, event) -> None:
+        if self.loading or self.updating_diffraction_color:
+            return
+        self.draft.diffraction_color = str(event.value)
+        self.diffraction_auto_color.value = False
+
+    def change_crystal_default_color(self, event) -> None:
+        if self.loading or self.updating_diffraction_color:
+            return
+        if event.value:
+            self.draft.diffraction_color = None
+            self.updating_diffraction_color = True
+            try:
+                self.diffraction_color.value = self.simulator.default_diffraction_color_for_crystal("FCC")
+                self.diffraction_auto_color.value = True
+            finally:
+                self.updating_diffraction_color = False
+        self.refresh_enabled()
 
     def reset_diffraction_color(self) -> None:
         state = self.simulator.panel_state_by_id(self.panel_id)
         if state is None or "diffraction" in self.draft.inherited:
             return
         self.draft.diffraction_color = None
-        self.diffraction_color.value = self.simulator.default_diffraction_color_for_crystal(state.crystal_name)
+        self.updating_diffraction_color = True
+        try:
+            self.diffraction_color.value = self.simulator.default_diffraction_color_for_crystal(state.crystal_name)
+            self.diffraction_auto_color.value = True
+        finally:
+            self.updating_diffraction_color = False
+        self.schedule_preview()
 
     def refresh_palette(self, kind: str) -> None:
         colors = getattr(self.draft, f"{kind}_colors")
@@ -7846,22 +8119,23 @@ class DisplaySettingsDialog:
             for kind, controls in self.palette_inputs.items():
                 setattr(draft, f"{kind}_colors", [str(control.value) for control in controls])
         if "diffraction" not in draft.inherited:
-            follow_max = self.diffraction_max_global is not None and self.diffraction_max_global.value
-            if not follow_max and self.diffraction_max_hkl.value is None:
+            if self.diffraction_max_hkl.value is None:
                 raise ValueError("Maximum hkl must be a whole number between 1 and 30.")
             settings.diffraction = PanelDiffractionSettings(
-                max_hkl=None if follow_max else self.diffraction_max_hkl.value,
+                max_hkl=self.diffraction_max_hkl.value,
                 spot_opacity=float(self.diffraction_spot_opacity.value) / 100,
                 spot_scale=float(self.diffraction_spot_scale.value) / 100)
             for name, control in self.diffraction_parameters.items():
                 value = control.value
                 setattr(settings.diffraction, name, value if name in {"simulation_method", "uniform_brightness"} else float(value))
             settings.diffraction.show_direct_beam = bool(self.diffraction_direct_beam.value)
+            settings.diffraction.auto_color_contrast = bool(self.diffraction_auto_color.value)
+            for name, control in self.contrast_controls.items():
+                setattr(settings.diffraction, name, control.value)
+            settings.diffraction.histogram_range = self.histogram_bounds
             use_default = self.crystal_default is not None and self.crystal_default.value
             if self.crystal_default is None and self.draft.diffraction_color is None:
-                state = self.simulator.panel_state_by_id(self.panel_id)
-                fallback = self.simulator.default_diffraction_color_for_crystal(state.crystal_name)
-                use_default = str(self.diffraction_color.value).upper() == fallback.upper()
+                use_default = True
             draft.diffraction_color = None if use_default else str(self.diffraction_color.value)
         return draft
 
@@ -7981,6 +8255,7 @@ class SimulatorApp:
         self.spot_size_scaling_input = None
         self.intensity_compression_input = None
         self.uniform_spot_brightness_input = None
+        self.diffraction_contrast_mode_input = None
         self.camera_length_input = None
         self.snap_back_input = None
         self.hex_four_index_input = None
@@ -8138,11 +8413,17 @@ Both builder Save buttons and **Export as CIF** check the sum of occupancies at 
 ### Diffraction settings
 - `Spot indices` labels diffraction spots.
 - `Current zone` prints the current or nearest zone axis on the diffraction panel.
-- Diffraction spot colors default to the panel crystal color and can be reassigned per panel. Combo panels keep each source pattern in its own panel color so overlapping phases can be distinguished.
+- `Auto color contrast` adapts the chosen diffraction color to the actual panel or export background, keeping its hue. It starts checked; editing the color unchecks it, and checking it again adapts that custom color. Reset diffraction color restores the crystal default and checks it. Typing the default color manually does not re-enable it. Combo panels keep each source pattern in its own color so overlapping phases can be distinguished.
 - `Advanced` contains simulation method, voltage, thickness, max hkl, camera length, intensity threshold, spot scaling, intensity compression, auto sync, snap-back view, and hexagonal four-index labeling.
 - `Uniform spot brightness` in Advanced gives every surviving reflection the same brightness. The threshold still uses compressed relative intensities, and the `Compression factor` remains adjustable from 0 to 200 in either brightness mode. Zero disables compression, leaving normalized intensities unchanged; 1 still enhances weak spots. Switching brightness modes does not change which spots pass the threshold. Spot sizes remain independently intensity-scaled; set `Spot size scaling effect` to zero for equal-sized spots. This setting also applies to combo patterns, image previews, and exports.
 - `Spot intensity threshold` accepts scientific notation down to `1e-10`; its default is `1e-4`. This is a visibility cutoff after compression, not a test of whether a reflection is symmetry-forbidden. The Ewald method's separate raw-intensity cutoff is unchanged. Hover over the Advanced controls for help.
 - Diffraction hover labels show relative intensities below `0.01` in scientific notation, such as `1.000e-5` or `1.235e-5`. Larger values use three decimal places; exact zero is shown as `0.000`. This formatting does not change the calculated intensity.
+- New sessions default to 300 kV, 150 mm camera length, and `Histogram` contrast. In panel display settings, `Diffraction patterns > Contrast mode` offers `Classic` (the original appearance) or `Histogram`. Histogram mode maps uncompressed relative intensities from the panel background color to the diffraction color, using linear, logarithmic, or square-root contrast. Compression, the display threshold, and uniform brightness are inactive in this mode; spot size remains independently adjustable.
+- The histogram counts calculated reflections, not detector pixels. Drag across it to set the minimum/maximum contrast limits; double-click or enable `Auto contrast` to restore the full range. Turning Auto off freezes the current limits without changing the view. Logarithmic contrast uses the lowest positive intensity; zeros map to the background. The direct beam remains in the histogram and contrast reference even when hidden. Hover always reports uncompressed relative intensity in both modes.
+- Histogram mode omits normalized relative intensities at or below `1e-15` from the pattern, histogram, and automatic limits. This is a display tolerance for negligible signals and numerical residue, not a universal physical-zero criterion. It does not change the underlying scattering calculation or dynamical results. Floating-point cancellation and rounded atomic coordinates can both leave very small nonzero intensities at nominally absent reflections.
+- For Ewald display, when `Current zone` has no `~` (within 0.5 degrees of that zone), reflections in the same projected zone-axis column are represented once by the strongest reflection and its index. The center is represented by `(000)`. The retained reflection keeps its calculated position and intensity at the actual tilt. Outside that tolerance, distinct off-zone spots remain visible. This display rule does not sum intensities or change the Ewald calculation.
+- `Diffraction contrast` in Advanced switches the global Classic/Histogram mode for new panels and panels following global diffraction settings. Local panel overrides remain unchanged; the same selection is available in Global display settings.
+- These controls change appearance, not scattering physics. Kinematic relative intensities and dynamical incident-beam-normalized intensities do not share an absolute scale. For visual comparisons, use comparable normalization/contrast limits and set size scaling to zero for equal-sized spots.
 
 ### Combo panels
 Use `Combo panel` to overlay diffraction patterns from multiple ordinary panels. This is useful for multiphase comparisons.
@@ -8151,8 +8432,8 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
 ### Display controls
 - `Scale bar` toggles scale bars in both crystal and diffraction panels.
 - `Crystal annotations` toggles vector and plane labels in the 3D crystal view.
-- Open the panel's gear icon for display settings. `Diffraction patterns` controls simulation method, camera length, voltage, thickness, maximum hkl, intensity threshold/compression, spot size scaling, uniform brightness, direct-beam visibility, spot size/opacity, and diffraction color. It follows global settings by default; uncheck `Use global diffraction settings` for local edits. `Vector/Plane colors` controls vector and plane palettes and styling.
-- `Global display settings` in Advanced sets section defaults. Panel sections can opt into these with their `Use global` checkboxes. `Use global maximum hkl` keeps following Advanced's `Max hkl`, even when other panel settings are local; uncheck it for a panel-specific limit.
+- Open the panel's gear icon for display settings. `Diffraction patterns` controls simulation method, camera length, voltage, thickness, maximum hkl, intensity threshold/compression, spot size scaling, uniform brightness, direct-beam visibility, spot size/opacity, and diffraction color. On first opening, sections are staged for local editing except panel backgrounds; Apply commits that choice. Explicit inheritance choices are remembered on reopening. `Vector/Plane colors` controls vector and plane palettes and styling.
+- `Global display settings` in Advanced sets section defaults. Panel sections can opt into these with their `Use global` checkboxes. `Maximum hkl` follows Advanced's `Max hkl` together with the other diffraction settings; uncheck `Use global diffraction settings` to edit it locally.
                 """
             ).classes("intro-text")
 
@@ -8200,14 +8481,22 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
                         step=1,
                         on_change=lambda _: None if getattr(self, "_applying_display_settings", False) else self.refresh_diffractions(clear_cache=True),
                     ).props("outlined dense")
-                    self.spot_threshold_input = ui.input(
-                        "Spot intensity threshold",
-                        value=f"{DEFAULT_SPOT_INTENSITY_THRESHOLD:g}",
-                        on_change=lambda _: self.refresh_diffractions(),
-                    ).props("outlined dense")
-                    self.uniform_spot_brightness_input = ui.checkbox(
-                        "Uniform spot brightness", value=False, on_change=lambda _: self.refresh_diffractions(),
-                    ).props("dense").classes("advanced-checkbox").style("grid-column: 1 / -1")
+                    self.diffraction_contrast_mode_input = ui.select(
+                        {"classic": "Classic", "histogram": "Histogram"}, label="Diffraction contrast",
+                        value=self.global_display_settings.diffraction.contrast_mode,
+                        on_change=self.change_global_diffraction_contrast,
+                    ).props("outlined dense").classes("full-width")
+                    with ui.grid(columns=3).classes("advanced-grid items-center").style("grid-column: 1 / -1"):
+                        with ui.element("div").classes("full-width") as threshold_field:
+                            self.spot_threshold_input = ui.input(
+                                "Spot intensity threshold",
+                                value=f"{DEFAULT_SPOT_INTENSITY_THRESHOLD:g}",
+                                on_change=lambda _: self.refresh_diffractions(),
+                            ).props("outlined dense").classes("full-width")
+                        with ui.element("div").classes("advanced-checkbox") as uniform_field:
+                            self.uniform_spot_brightness_input = ui.checkbox(
+                                "Uniform spot brightness", value=False, on_change=lambda _: self.refresh_diffractions(),
+                            ).props("dense").classes("advanced-checkbox")
                     with ui.element("div").classes("advanced-slider-field") as compression_field:
                         ui.label("Compression factor").classes("advanced-slider-label")
                         self.intensity_compression_input = ui.slider(
@@ -8262,12 +8551,14 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
                  "Specimen thickness in nm. Controls the intensity of off-zone reflections in the Ewald-sphere method; not used by Pymatgen."),
                 (self.max_hkl_input,
                  "Limits the Miller indices searched for reflections. Higher values include higher-order spots but take longer to calculate."),
-                (self.spot_threshold_input,
-                 "Show spots with compressed relative intensity above this value. Range: 1e-10 to 1; default: 1e-4. Scientific notation is accepted. Applies in both brightness modes."),
-                (self.uniform_spot_brightness_input,
-                 "Draw all spots above the threshold at equal brightness. Compression still affects the cutoff, and spot size scaling remains independent."),
+                (threshold_field,
+                 "Show spots with compressed relative intensity above this value. Range: 1e-10 to 1; default: 1e-7. Scientific notation is accepted. Applies in both brightness modes. Only allowed in Classic contrast mode"),
+                (self.diffraction_contrast_mode_input,
+                 "Different diffraction spot contrast modes"),
+                (uniform_field,
+                 "Draw all spots above the threshold at equal brightness. Compression still affects the cutoff, and spot size scaling remains independent. Only allowed in Classic contrast mode"),
                 (compression_field,
-                 "Enhances weak relative intensities before applying the threshold. Range: 0 to 200; 0 disables compression. Display/filtering only; does not change the scattering calculation."),
+                 "Enhances weak relative intensities before applying the threshold. Range: 0 to 200; 0 disables compression. Display/filtering only; does not change the scattering calculation. Only allowed in Classic contrast mode"),
                 (size_scaling_field,
                  "Controls how strongly spot size varies with compressed intensity. Zero gives equal-sized spots; one gives the full size variation. Does not change which spots pass the threshold."),
                 (self.snap_back_input,
@@ -8284,6 +8575,23 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
             ):
                 with control:
                     ui.tooltip(help_text).props('anchor="bottom left" self="top left" :offset="[0, 8]" delay=300').classes("advanced-tooltip")
+        self.sync_global_contrast_controls()
+
+    async def change_global_diffraction_contrast(self, event) -> None:
+        if (getattr(self, "_applying_display_settings", False)
+                or event.value == self.global_display_settings.diffraction.contrast_mode):
+            return
+        draft = self.display_settings_draft()
+        draft.display.diffraction.contrast_mode = event.value
+        await self.apply_display_settings_draft(None, draft)
+
+    def sync_global_contrast_controls(self) -> None:
+        mode = self.global_display_settings.diffraction.contrast_mode
+        if self.diffraction_contrast_mode_input is not None:
+            self.diffraction_contrast_mode_input.value = mode
+        for control in (self.uniform_spot_brightness_input, self.intensity_compression_input, self.spot_threshold_input):
+            if control is not None:
+                control.set_enabled(mode == "classic")
 
     def open_theme_dialog(self) -> None:
         if self.theme_editor is not None:
@@ -8356,6 +8664,8 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         validate_display_settings(draft.display)
         if draft.display.diffraction.max_hkl is not None:
             draft.display.diffraction.max_hkl = int(draft.display.diffraction.max_hkl)
+        elif panel_id is not None and "diffraction" not in draft.inherited:
+            draft.display.diffraction.max_hkl = self.current_max_hkl()
         draft.display.cells = tuple(int(n) for n in draft.display.cells)
         for kind in ("vector", "plane"):
             values = getattr(draft, f"{kind}_colors")
@@ -8488,6 +8798,7 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
                     self.apply_interface_theme()
                 self.element_colors = element_colors.copy()
                 self.global_display_settings = copy.deepcopy(draft.display)
+                self.sync_global_contrast_controls()
                 self.vector_colors, self.plane_colors = draft.vector_colors.copy(), draft.plane_colors.copy()
                 self.global_diffraction_color = draft.diffraction_color
                 self._diffraction_defaults = global_parameters.copy()
@@ -8587,14 +8898,16 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         return fallback
 
     def default_diffraction_color_for_crystal(self, crystal_name: str, *, background: str | None = None) -> str:
-        if crystal_name in LIGHT_BACKGROUND_DEMO_COLORS and background is not None and contrast_text_color(background) == "#000000":
-            return LIGHT_BACKGROUND_DEMO_COLORS[crystal_name]
         fallback = DEFAULT_DIFFRACTION_COLORS.get(str(crystal_name or ""), "#31F7F1")
         try:
             definition = self.library.get(str(crystal_name or ""))
         except Exception:
-            return fallback
-        return DEFAULT_DIFFRACTION_COLORS.get(definition.name, dominant_color(definition))
+            color = fallback
+        else:
+            color = DEFAULT_DIFFRACTION_COLORS.get(definition.name, dominant_color(definition))
+        if background is None:
+            return color
+        return diffraction_contrast_color(color, background)
 
     def diffraction_color_for_state(self, state: PanelState) -> str:
         fallback = self.default_diffraction_color_for_crystal(state.crystal_name)
@@ -8606,11 +8919,9 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
 
     def display_diffraction_color(self, state: PanelState, background: str | None = None) -> str:
         color = self.diffraction_color_for_state(state)
-        custom = state.diffraction_color_custom or (
-            "diffraction" in state.global_display_sections and getattr(self, "global_diffraction_color", None) is not None)
-        if not custom and color == DEFAULT_DIFFRACTION_COLORS.get(state.crystal_name):
-            return self.default_diffraction_color_for_crystal(state.crystal_name,
-                background=background if background is not None else state.display_settings.backgrounds.diffraction)
+        if state.display_settings.diffraction.auto_color_contrast:
+            return diffraction_contrast_color(color,
+                background if background is not None else state.display_settings.backgrounds.diffraction)
         return color
 
     def set_panel_crystal(self, state: PanelState, crystal_name: str, force_default_color: bool = False,
@@ -8642,7 +8953,9 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         color = self.normalize_palette_color(value, self.diffraction_color_for_state(state))
         state.global_display_sections.discard("diffraction")
         state.diffraction_color_custom = True
-        if color == state.diffraction_color:
+        auto_color = state.display_settings.diffraction.auto_color_contrast
+        state.display_settings.diffraction.auto_color_contrast = False
+        if color == state.diffraction_color and not auto_color:
             return
         state.diffraction_color = color
         self.redraw_panel_diffractions({panel_id})
@@ -8655,6 +8968,7 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         state.global_display_sections.discard("diffraction")
         state.diffraction_color = self.default_diffraction_color_for_crystal(state.crystal_name)
         state.diffraction_color_custom = False
+        state.display_settings.diffraction.auto_color_contrast = True
         self.redraw_panel_diffractions({panel_id})
         self.refresh_combo_panels_for_sources({panel_id})
 
@@ -8739,13 +9053,14 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         colors = self.element_colors if draft.panel_element_colors is None else draft.panel_element_colors
         payload = dict(display=asdict(draft.display), element_colors=colors.copy(),
                        vector_colors=draft.vector_colors.copy(), plane_colors=draft.plane_colors.copy(),
-                       diffraction_color=draft.diffraction_color or self.default_diffraction_color_for_crystal(
-                           state.crystal_name, background=draft.display.backgrounds.diffraction),
+                       diffraction_color=draft.diffraction_color or self.default_diffraction_color_for_crystal(state.crystal_name),
                        view_vector=np.asarray(view).tolist(), roll=float(roll), camera=camera,
                        plane_text=state.plane_text, vector_text=state.vector_text, applied_zone_text=state.applied_zone_text,
                        crystal_view_percent=state.crystal_view_percent,
                        visibility={key: draft.annotation_visibility.get(key, getattr(self, method)())
                                    for key, method in SAVED_VISIBILITY_METHODS.items()})
+        if payload["display"]["diffraction"]["max_hkl"] is None:
+            payload["display"]["diffraction"]["max_hkl"] = self.current_max_hkl()
         # Validate the complete snapshot, including marker geometry, before offering to save it.
         probe = PanelState(panel_id=panel_id, crystal_name=state.crystal_name)
         self.restore_saved_view(probe, dict(id="validation", crystal_id=crystal_identity(definition), payload=payload))
@@ -8758,6 +9073,11 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         data = view["payload"]
         try:
             settings = display_settings_from_dict(data["display"])
+            # Older views stored the already displayed color, without a separate switch.
+            if "auto_color_contrast" not in data["display"].get("diffraction", {}):
+                settings.diffraction.auto_color_contrast = False
+            if settings.diffraction.max_hkl is None:
+                settings.diffraction.max_hkl = self.current_max_hkl()
             colors = validate_element_colors(data["element_colors"])
             direction = np.asarray(data["view_vector"], dtype=float)
             roll, split = float(data["roll"]), float(data["crystal_view_percent"])
@@ -9877,6 +10197,9 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
                 min-width: 280px;
                 width: 100%;
             }
+            .panel-settings-body.q-splitter--horizontal .display-settings-controls {
+                min-width: 0;
+            }
             .display-settings-controls {
                 container-type: inline-size;
                 min-width: 0;
@@ -10771,6 +11094,24 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
             return intensity
         return np.log1p(compression * intensity) / math.log1p(compression)
 
+    def diffraction_hover_intensities(self, intensity: np.ndarray, state: PanelState) -> np.ndarray:
+        settings = state.display_settings.diffraction
+        if settings.contrast_mode == "histogram":
+            return intensity
+        compression = self.diffraction_parameter("compression", settings)
+        # Classic caches contain compressed values; undo only that display transform.
+        return np.expm1(intensity * math.log1p(compression)) / compression if compression else intensity
+
+    def kinematic_histogram_spots(self, state: PanelState) -> np.ndarray:
+        display = replace(state.display_settings, diffraction=replace(state.display_settings.diffraction,
+            contrast_mode="histogram", show_direct_beam=True))
+        return self.diffraction_spots_for_state(replace(state, display_settings=display))
+
+    @staticmethod
+    def kinematic_contrast_limits(raw: np.ndarray, settings: PanelDiffractionSettings) -> tuple[float, float]:
+        from CrysDiS_abtem import intensity_range
+        return intensity_range(raw, settings.contrast_scale) if settings.contrast_auto else (settings.contrast_min, settings.contrast_max)
+
     def diffraction_spot_sizes(self, intensity: np.ndarray, state: PanelState) -> np.ndarray:
         sizes = BASE_DIFFRACTION_MARKER_SIZE + EXTRA_DIFFRACTION_MARKER_SIZE * self.diffraction_parameter("size_scaling", state.display_settings.diffraction) * intensity**1.18
         return sizes * state.display_settings.diffraction.spot_scale
@@ -10779,6 +11120,15 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
                                   *, state: PanelState | None = None) -> np.ndarray:
         base, scale = (0.14, 0.70) if combo else (0.18, 0.82)
         opacity = state.display_settings.diffraction.spot_opacity if state is not None else 1.0
+        if state is not None and state.display_settings.diffraction.contrast_mode == "histogram":
+            from CrysDiS_abtem import contrast_domain, display_values, logarithmic_minimum
+            settings = state.display_settings.diffraction
+            raw = self.kinematic_histogram_spots(state)[:, 2]
+            limits = self.kinematic_contrast_limits(raw, settings)
+            floor = logarithmic_minimum(raw, limits)
+            low, high = contrast_domain(raw, settings.contrast_scale, floor, limits)
+            # Alpha blends the spot color with the actual panel/export background.
+            return np.clip((display_values(intensity, settings.contrast_scale, floor) - low) / (high - low), 0., 1.) * opacity
         if self.diffraction_parameter("uniform_brightness", state.display_settings.diffraction if state else None):
             # Preserve relative intensities for filtering, size scaling, labels, and hover text.
             return np.full_like(intensity, (base + scale) * opacity, dtype=float)
@@ -11156,8 +11506,10 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
             self.diffraction_parameter("voltage_kv", settings),
             self.diffraction_parameter("thickness_nm", settings),
             self.diffraction_parameter("camera_length_mm", settings),
-            self.diffraction_parameter("intensity_threshold", settings),
-            self.diffraction_parameter("compression", settings),
+            self.diffraction_parameter("intensity_threshold", settings) if settings.contrast_mode == "classic" else None,
+            self.diffraction_parameter("compression", settings) if settings.contrast_mode == "classic" else None,
+            settings.contrast_mode,
+            zone_axis_match_from_view(model, view) if method == SIMULATION_METHOD_EWALD else None,
             tuple(float(value) for value in np.round(view, 6)),
             round(float(state.roll), 5),
         )
@@ -11168,9 +11520,26 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         settings = state.display_settings.diffraction
         cached = self.diffraction_spot_cache.get(key)
         if cached is None:
-            compute = (self.compute_pymatgen_tem_spots if self.diffraction_parameter("simulation_method", settings) == SIMULATION_METHOD_PYMATGEN
+            method = self.diffraction_parameter("simulation_method", settings)
+            compute = (self.compute_pymatgen_tem_spots if method == SIMULATION_METHOD_PYMATGEN
                        else self.compute_ewald_spots)
-            cached = compute(model, state.view_vector, state.roll, max_hkl=self.max_hkl_for_state(state), settings=settings)
+            kwargs = {"uncompressed": True} if settings.contrast_mode == "histogram" else {}
+            cached = compute(model, state.view_vector, state.roll, max_hkl=self.max_hkl_for_state(state), settings=settings, **kwargs)
+            if settings.contrast_mode == "histogram":
+                # Only the display cache is cropped; scientific reflection tables stay intact.
+                cached = cached[np.isfinite(cached[:, 2]) & (cached[:, 2] > KINEMATIC_HISTOGRAM_ZERO_TOLERANCE)]
+            if method == SIMULATION_METHOD_EWALD and len(cached):
+                # Match the zone label's tolerance when grouping reciprocal columns.
+                # Keep the strongest row's actual tilted position/intensity, not a sum.
+                axis, exact = zone_axis_match_from_view(model, state.view_vector)
+                if exact:
+                    basis = np.column_stack(projection_basis(direction_to_cart(axis, model), 0.))
+                    projected = cached[:, 3:6] @ model.reciprocal @ basis
+                else:
+                    projected = cached[:, :2] / self.detector_scale_for_settings(settings)
+                order = np.lexsort((np.any(cached[:, 3:6] != 0, axis=1), -cached[:, 2]))
+                _, first = np.unique(np.round(projected[order], 10), axis=0, return_index=True)
+                cached = cached[np.sort(order[first])]
             self.diffraction_spot_cache[key] = cached
             self.trim_cache(self.diffraction_spot_cache, 512)
         return cached if settings.show_direct_beam else cached[np.any(cached[:, 3:6] != 0, axis=1)]
@@ -11266,7 +11635,8 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         return reflections
 
     def compute_pymatgen_tem_spots(self, model: CrystalModel, view_vector: np.ndarray, roll: float,
-                                   *, max_hkl: int | None = None, settings: PanelDiffractionSettings | None = None) -> np.ndarray:
+                                   *, max_hkl: int | None = None, settings: PanelDiffractionSettings | None = None,
+                                   uncompressed: bool = False) -> np.ndarray:
         zone_axis = integer_zone_axis_from_view(model, view_vector)
         reflections = self.pymatgen_tem_reflections(model, zone_axis, max_hkl=max_hkl, settings=settings)
         if reflections is None:
@@ -11285,9 +11655,9 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
                 normal = np.array([1.0, 0.0, 0.0])
             u_axis, v_axis = projection_basis(normal, roll)
             detector_scale = self.detector_scale_for_settings(settings)
-            display_intensity = self.diffraction_display_intensities(raw_intensity, settings)
+            display_intensity = raw_intensity if uncompressed else self.diffraction_display_intensities(raw_intensity, settings)
             nonzero = ~np.all(hkl == 0, axis=1)
-            visible = (display_intensity > threshold) & nonzero
+            visible = nonzero if uncompressed else (display_intensity > threshold) & nonzero
             g_vectors = hkl[visible].astype(float) @ model.reciprocal
             rows = [[0.0, 0.0, 1.0, 0, 0, 0]]
             if len(g_vectors):
@@ -11311,7 +11681,8 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
             return np.empty((0, 6), dtype=float)
 
     def compute_ewald_spots(self, model: CrystalModel, view_vector: np.ndarray, roll: float,
-                            *, max_hkl: int | None = None, settings: PanelDiffractionSettings | None = None) -> np.ndarray:
+                            *, max_hkl: int | None = None, settings: PanelDiffractionSettings | None = None,
+                            uncompressed: bool = False) -> np.ndarray:
         hkl, reciprocal_points, structure_intensity = self.reciprocal_points_for_model(model, max_hkl=max_hkl)
         if len(hkl) == 0:
             return np.empty((0, 6), dtype=float)
@@ -11343,8 +11714,8 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
         raw_intensity[zero_beam] = max(float(raw_intensity.max(initial=1.0)), 1.0)
         if raw_intensity.max(initial=0.0) > 0:
             raw_intensity = raw_intensity / raw_intensity.max()
-        display_intensity = self.diffraction_display_intensities(raw_intensity, settings)
-        visible = (display_intensity > self.diffraction_parameter("intensity_threshold", settings)) & valid_curvature
+        display_intensity = raw_intensity if uncompressed else self.diffraction_display_intensities(raw_intensity, settings)
+        visible = valid_curvature if uncompressed else (display_intensity > self.diffraction_parameter("intensity_threshold", settings)) & valid_curvature
         return np.column_stack(
             (
                 x_plot[visible],
