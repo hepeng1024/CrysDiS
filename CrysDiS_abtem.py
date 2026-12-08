@@ -40,6 +40,70 @@ MAX_SPECIMEN_EXPORT_EDGE = 4096
 DIFFRACTION_COLOR_SCALES = {"default": "Default", **{name: name for name in (
     "Viridis", "Magma", "Cividis", "Inferno", "Plasma", "Turbo", "Gray", "Hot", "Blues", "Greens", "Ice", "Thermal")}}
 
+# Fit labels in screen space after Plotly has established the actual axes/zoom.
+INDEX_LABEL_LAYOUT = r"""
+    if (!el.saedIndexLayout) {
+        el.saedIndexLayout = () => {
+            const xa = el._fullLayout?.xaxis, ya = el._fullLayout?.yaxis;
+            if (!xa || !ya || !el.getClientRects().length) return;
+            const labels = [];
+            for (const group of el.querySelectorAll('.scatterlayer .trace')) {
+                const trace = group.__data__?.[0]?.trace;
+                if (!trace?.meta?.saed_indices) continue;
+                for (const node of group.querySelectorAll('.textpoint')) {
+                    const text = node.querySelector('text'), i = text?.__data__?.i;
+                    node.style.visibility = 'hidden';
+                    if (i === undefined) continue;
+                    const x = xa.l2p(trace.x[i]), y = ya.l2p(trace.y[i]);
+                    if (!Number.isFinite(x + y) || x < 0 || y < 0 || x > xa._length || y > ya._length) continue;
+                    text.setAttribute('x', 0); text.setAttribute('y', 0);
+                    text.setAttribute('text-anchor', 'start');
+                    text.style.fontSize = '12px';
+                    labels.push({node, text, x, y, i, priority: trace.customdata[i][1], box: text.getBBox()});
+                }
+            }
+            // Spatial buckets keep dense patterns from requiring all-pairs comparisons.
+            const grid = new Map(), cell = 48;
+            const keys = b => {
+                const result = [];
+                for (let x = Math.floor(b[0]/cell); x <= Math.floor(b[2]/cell); x++)
+                    for (let y = Math.floor(b[1]/cell); y <= Math.floor(b[3]/cell); y++) result.push(`${x},${y}`);
+                return result;
+            };
+            const insert = b => {for (const k of keys(b)) {if (!grid.has(k)) grid.set(k, []); grid.get(k).push(b);}};
+            const intersects = b => keys(b).some(k => (grid.get(k) || []).some(a =>
+                b[0] < a[2] && b[2] > a[0] && b[1] < a[3] && b[3] > a[1]));
+            for (const p of labels) insert([p.x-3, p.y-3, p.x+3, p.y+3]);
+            const neighbors = new Map(grid);
+            grid.clear();
+            labels.sort((a,b) => b.priority-a.priority || a.i-b.i);
+            for (const p of labels) {
+                let spacing = 28;
+                for (const k of keys([p.x-28, p.y-28, p.x+28, p.y+28]))
+                    for (const b of neighbors.get(k) || []) {
+                        const d = Math.hypot((b[0]+b[2])/2-p.x, (b[1]+b[3])/2-p.y);
+                        if (d > .01) spacing = Math.min(spacing, d);
+                    }
+                const size = Math.max(10, Math.min(12, Math.round(spacing * .5))), scale = size/12;
+                const w = p.box.width*scale, h = p.box.height*scale, gap = 6;
+                const offsets = [[gap,-gap-h],[-gap-w,-gap-h],[gap,gap],[-gap-w,gap],
+                                 [-w/2,-gap-h],[-w/2,gap],[gap,-h/2],[-gap-w,-h/2]];
+                for (const [dx,dy] of offsets) {
+                    const left = p.x+dx, top = p.y+dy, b = [left-2,top-2,left+w+2,top+h+2];
+                    if (b[0] < 0 || b[1] < 0 || b[2] > xa._length || b[3] > ya._length || intersects(b)) continue;
+                    p.text.style.fontSize = `${size}px`;
+                    p.node.setAttribute('transform', `translate(${left-p.box.x*scale},${top-p.box.y*scale})`);
+                    p.node.style.visibility = 'visible';
+                    insert(b);
+                    insert([p.x-3, p.y-3, p.x+3, p.y+3]);
+                    break;
+                }
+            }
+        };
+    }
+    el.saedIndexLayout();
+"""
+
 
 class ImageExportCancelled(Exception):
     pass
@@ -620,6 +684,7 @@ def detector_axis_range(coordinates):
 
 
 def intensity_histogram(values, logarithmic=True, bins=100):
+    """Return bin centers, widths, counts and the exact edges used for counting."""
     values = np.asarray(values, dtype=float).ravel()
     values = values[np.isfinite(values) & (values >= 0)]
     low, high = intensity_range(values, "log" if logarithmic else "linear")
@@ -639,7 +704,7 @@ def intensity_histogram(values, logarithmic=True, bins=100):
         edges = np.unique(np.linspace(low, high, bins + 1))
         centers = (edges[:-1] + edges[1:]) / 2
     counts, _ = np.histogram(values, edges)
-    return centers, np.diff(edges), counts, (float(edges[0]), float(edges[-1]))
+    return centers, np.diff(edges), counts, edges
 
 
 def single_color_spot_style(values, peak, size_scaling, scale="linear", floor=None):
@@ -746,6 +811,79 @@ def detector_labels(positions, labels):
         key = tuple(np.round(position[:2], 7))
         groups.setdefault(key, []).append(label)
     return list(groups), [" / ".join(items) for items in groups.values()]
+
+
+def index_label_data(positions, values, labels):
+    """One compact caption per projected spot, with all indices retained for hover."""
+    order = np.argsort(-np.asarray(values), kind="stable")
+    groups = {}
+    for i in order:
+        key = tuple(np.round(positions[i][:2], 7))
+        groups.setdefault(key, []).append((labels[i], float(values[i])))
+    members = list(groups.values())
+    captions = [items[0][0] + (f" +{len(items)-1}" if len(items) > 1 else "") for items in members]
+    return list(groups), captions, members, [items[0][1] for items in members]
+
+
+def index_label_trace(positions, values, labels, color, intensity_label, pixels=None, shadow=False):
+    xy, captions, groups, strengths = index_label_data(positions, values, labels)
+    custom = [[" / ".join(label for label, _ in items), strength,
+               "<br>".join(f"{label}: {format_intensity(value)}" for label, value in items)]
+              for items, strength in zip(groups, strengths)]
+    pixel_hover = ""
+    if pixels is not None:
+        qx, qy, raw, pixel_units = pixels
+        for point, row in zip(xy, custom):
+            row.append(format_intensity(raw[np.argmin(abs(qx-point[0])), np.argmin(abs(qy-point[1]))]))
+        pixel_hover = f"Pixel {pixel_units}: %{{customdata[3]}}<br>"
+    return go.Scatter(x=[p[0] for p in xy], y=[p[1] for p in xy], text=captions,
+        mode="markers+text", textposition="top right", meta=dict(saed_indices=True),
+        marker=dict(size=8, color="rgba(0,0,0,0)", line=dict(width=0)),
+        textfont=dict(size=12, color=color, shadow="0 0 2px #000, 0 0 2px #000" if shadow else "none"),
+        customdata=custom,
+        hovertemplate=pixel_hover + f"Indexed {intensity_label}:<br>%{{customdata[2]}}"
+            + "<br>qx: %{x:.5g} nm^-1<br>qy: %{y:.5g} nm^-1<extra></extra>",
+        showlegend=False)
+
+
+def draw_index_labels(ax, positions, values, labels, color, shadow=False):
+    """Fit PNG labels at the final axes size, in physical points (not export pixels)."""
+    from matplotlib.font_manager import FontProperties
+    from matplotlib.transforms import Bbox
+    from scipy.spatial import cKDTree
+    xy, captions, _groups, _strengths = index_label_data(positions, values, labels)
+    if not xy:
+        return
+    ax.figure.canvas.draw()
+    renderer = ax.figure.canvas.get_renderer()
+    unit = 72 / ax.figure.dpi
+    points = ax.transData.transform(xy) * unit
+    bounds = ax.bbox.extents * unit
+    visible = np.all((points >= bounds[:2]) & (points <= bounds[2:]), axis=1)
+    tree = cKDTree(points[visible])
+    occupied = []
+    for index in np.flatnonzero(visible):
+        x, y = points[index]
+        distance = tree.query([x, y], k=2)[0][1]
+        size = float(np.clip(distance * .5, 7, 9))
+        width, height, descent = renderer.get_text_width_height_descent(captions[index], FontProperties(size=size), False)
+        w, h = width * unit, (height + descent) * unit
+        gap = 4
+        for dx, dy in ((gap,gap), (-gap-w,gap), (gap,-gap-h), (-gap-w,-gap-h),
+                       (-w/2,gap), (-w/2,-gap-h), (gap,-h/2), (-gap-w,-h/2)):
+            box = Bbox.from_extents(x+dx-2, y+dy-2, x+dx+w+2, y+dy+h+2)
+            if (box.x0 < bounds[0] or box.y0 < bounds[1] or box.x1 > bounds[2] or box.y1 > bounds[3]
+                    or any(box.overlaps(other) for other in occupied)):
+                continue
+            annotation = ax.annotate(captions[index], xy[index], xytext=(dx, dy), textcoords="offset points",
+                                     fontsize=size, color=color, va="bottom", ha="left", clip_on=True)
+            annotation.set_in_layout(False)
+            if shadow:
+                from matplotlib import patheffects
+                annotation.set_path_effects([patheffects.withStroke(linewidth=1.5, foreground="black")])
+            occupied.append(box)
+            occupied.append(Bbox.from_extents(x-2, y-2, x+2, y+2))
+            break
 
 
 def specimen_view(points, view, radius):
@@ -1248,7 +1386,7 @@ class DynamicalWorkspace:
                                 self.normalize_direct = ui.checkbox("Normalize direct beam to 1", on_change=lambda _: self.render_result()).tooltip(
                                     "Display I/I000 per frame, before contrast. Detector pixels use the central pixel; spots use the integrated (000) reflection. Raw data and curves are unchanged.")
                                 self.labels = ui.checkbox("Indices", on_change=lambda _: self.render_result()).tooltip(
-                                    "Label indexed Bragg positions, including over detector pixels. Diffuse pixels do not have unique Miller indices.")
+                                    "Label indexed Bragg positions without overlapping. Zoom in to reveal more labels; hover shows all coincident indices. Diffuse pixels do not have unique Miller indices.")
                             self.normalization_note = ui.label("").classes("text-sm text-warning")
                             self.normalization_note.set_visibility(False)
                             with ui.row().classes("w-full items-center gap-4") as self.single_color_controls:
@@ -1513,6 +1651,13 @@ class DynamicalWorkspace:
                     ui.button(icon="close_fullscreen", on_click=self.pattern_dialog.close).props(
                         "flat round dense aria-label='Restore diffraction panel'").tooltip("Restore diffraction panel (Esc)")
                 self.pattern_large = ui.plotly(self.plot_data(self.empty_figure())).classes("saed-pattern-large")
+        for plot in (self.pattern, self.pattern_large):
+            for event in ("plotly_afterplot", "plotly_relayout"):
+                plot.on(event, js_handler=f"""() => {{
+                    const el = getHtmlElement({plot.id});
+                    if (!el) return;
+                    {INDEX_LABEL_LAYOUT}
+                }}""")
         self.pattern_dialog.on("show", self.resize_plots)
         self.pattern_dialog.on("hide", self.clear_expanded_pattern)
         with ui.dialog() as self.cif_dialog, ui.card().classes("w-96 max-w-full"):
@@ -1708,7 +1853,7 @@ The log displays affine deviations below 1e-12 from the identity as zero (below 
 - **Incident beam:** default hover values are calculated intensities relative to the incoming beam.
 - **Normalize direct beam to 1:** displays **I / direct beam** for each frame, before contrast. Pixels use the central pixel; spot views use the integrated (000) reflection. The reference includes the direct beam even when hidden. Other reflections can exceed 1. If the reference is missing or zero, incident-beam-relative values are retained with a warning.
 - **Display only:** contrast, direct-beam visibility, normalization and Gaussian blur affect visualization and PNGs. Tables, curves, CSV, NPZ and saved raw results retain incident-beam-relative intensities.
-- **Detector pixels:** preserve diffuse scattering. Indexed spots integrate those pixels. Indices overlay indexed Bragg positions with positive intensity; diffuse pixels have no unique Miller indices, and coincident projected reflections share a label.
+- **Detector pixels:** preserve diffuse scattering. Indexed spots integrate those pixels. Indices label the strongest reflections first and omit captions that would overlap; zoom in or enlarge the pattern to reveal more. Coincident projected reflections share a compact label; hover lists all their indices and intensities. Diffuse pixels have no unique Miller indices.
 - **Color scale / Reverse colors:** apply to pixels, indexed spots and PNGs. Default uses Magma for pixels and Viridis for indexed spots; single-color spots use their own color control.
 - **Enlarge diffraction pattern:** the expand icon above the plot opens the current frame in a full-window view with zoom, pan and hover. Use the shrink icon or Escape to return; the original panel and simulation data are unchanged.
 - **Hover precision:** three decimal places, with scientific notation below 0.01. Saved numerical data retain full precision.
@@ -2859,7 +3004,8 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
             return
 
     def render_histogram(self, raw, limits, label, detector):
-        centers, widths, counts, domain = intensity_histogram(raw, self.hist_log_x.value)
+        centers, widths, counts, edges = intensity_histogram(raw, self.hist_log_x.value)
+        domain = (float(edges[0]), float(edges[-1]))
         self.updating_contrast = True
         try:
             self.presented_contrast_values = tuple(float(v) for v in limits)
@@ -2877,8 +3023,9 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         self.contrast_note.set_text("")
         fig = self.empty_figure()
         fig.add_trace(go.Bar(x=centers.tolist(), y=counts.tolist(), width=widths.tolist(),
-            customdata=[format_intensity(v) for v in centers],
-            marker_color=self.simulator.theme.primary, hovertemplate="Intensity: %{customdata}<br>Count: %{y}<extra></extra>"))
+            customdata=[[format_intensity(low), format_intensity(high)] for low, high in zip(edges[:-1], edges[1:])],
+            marker_color=self.simulator.theme.primary,
+            hovertemplate="Bin range: %{customdata[0]} to %{customdata[1]}<br>Count: %{y}<extra></extra>"))
         fig.update_layout(title=dict(text="Raw pixel histogram" if detector else "Reflection intensity histogram", font_size=14),
             xaxis=dict(title=label, type="log" if self.hist_log_x.value else "linear", range=list(extent), **ticks),
             yaxis=dict(title="Pixels" if detector else "Reflections", type="log" if self.hist_log_y.value else "linear", fixedrange=True),
@@ -2931,13 +3078,10 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                           colorscale=colorscale, colorbar=dict(title=colorbar_title, **intensity_ticks(lower, upper)),
                           hovertemplate="qx: %{x:.5g} nm^-1<br>qy: %{y:.5g} nm^-1<br>" + intensity_label + ": %{customdata}<extra></extra>"))
             if self.labels.value:
-                label_divisor, _, _ = self.display_normalization()
-                pos, _vals, labels = visible_reflections(arrays, i, self.central.value, detector=True, divisor=label_divisor)
-                xy, labels = detector_labels(pos, labels)
-                fig.add_trace(go.Scatter(x=[p[0] for p in xy], y=[p[1] for p in xy], mode="text", text=labels,
-                                        textposition="top right", textfont=dict(color="white", size=12,
-                                            shadow="0 0 2px #000, 0 0 2px #000"),
-                                        hoverinfo="skip", showlegend=False))
+                label_divisor, label_units, _ = self.display_normalization()
+                pos, vals, labels = visible_reflections(arrays, i, self.central.value, detector=True, divisor=label_divisor)
+                fig.add_trace(index_label_trace(pos, vals, labels, "white", label_units,
+                                               pixels=(qx, qy, raw, intensity_label), shadow=True))
         else:
             pos, vals, labels = visible_reflections(arrays, i, self.central.value, divisor=divisor)
             custom = [[label, format_intensity(v)] for label, v in zip(labels, vals)]
@@ -2948,10 +3092,12 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
             else:
                 marker = dict(size=10, color=display_values(vals, self.scale.value, floor).tolist(), colorscale=colorscale,
                               cmin=lower, cmax=upper, showscale=True, colorbar=dict(title=colorbar_title, **intensity_ticks(lower, upper)))
-            fig.add_trace(go.Scatter(x=pos[:,0].tolist(), y=pos[:,1].tolist(), mode="markers+text" if self.labels.value else "markers",
-                          text=labels if self.labels.value else None, textposition="top right", customdata=custom,
-                          marker=marker, textfont=dict(color="#E5E7EB") if monochrome else None,
+            fig.add_trace(go.Scatter(x=pos[:,0].tolist(), y=pos[:,1].tolist(), mode="markers", customdata=custom,
+                          marker=marker,
                           hovertemplate="%{customdata[0]}<br>" + intensity_label + ": %{customdata[1]}<br>qx: %{x:.5g} nm^-1<br>qy: %{y:.5g} nm^-1<extra></extra>"))
+            if self.labels.value:
+                color = "#E5E7EB" if monochrome or self.simulator.theme.dark else "#111111"
+                fig.add_trace(index_label_trace(pos, vals, labels, color, intensity_label))
         fig.update_layout(xaxis=dict(title="qx (1/nm)", zeroline=False), yaxis=dict(title="qy (1/nm)", scaleanchor="x", scaleratio=1, zeroline=False))
         self.pattern.update_figure(self.plot_data(fig))
         self.pattern_expand.enable()
@@ -3352,6 +3498,7 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
         cmap = diffraction_colormap(self.selected_colorscale())
         raw = np.asarray(arrays[f"pixels_{i}"] if detector else arrays["intensities"][i], dtype=float) / divisor
         _, floor, (lower, upper) = self.display_contrast(raw, divisor)
+        index_args = None
         if detector:
             qx, qy = arrays[f"qx_{i}"], arrays[f"qy_{i}"]
             displayed = detector_display(raw, qx, qy, self.blur_sigma.value or 1. if self.blur.value else 0., self.central.value)
@@ -3366,13 +3513,9 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                 artist = ax.pcolormesh(qx, qy, display_values(displayed, self.scale.value, floor).T,
                     cmap=cmap, shading="nearest", vmin=lower, vmax=upper)
             if self.labels.value and not hide_labels:
-                from matplotlib import patheffects
                 label_divisor, _, _ = self.display_normalization(frame=i)
-                pos, _vals, labels = visible_reflections(arrays, i, self.central.value, detector=True, divisor=label_divisor)
-                xy, labels = detector_labels(pos, labels)
-                for point, label in zip(xy, labels):
-                    ax.annotate(label, point, xytext=(4, 4), textcoords="offset points", fontsize=7, color="white",
-                                path_effects=[patheffects.withStroke(linewidth=1.5, foreground="black")], clip_on=True)
+                pos, vals, labels = visible_reflections(arrays, i, self.central.value, detector=True, divisor=label_divisor)
+                index_args = (ax, pos, vals, labels, "white", True)
         else:
             pos, vals, labels = visible_reflections(arrays, i, self.central.value, divisor=divisor)
             if monochrome:
@@ -3384,17 +3527,15 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                 artist = ax.scatter(pos[:,0], pos[:,1], c=display_values(vals, self.scale.value, floor), cmap=cmap,
                                     vmin=lower, vmax=upper, s=28)
             if self.labels.value and not hide_labels:
-                for xy, label in zip(pos, labels):
-                    ax.annotate(label, xy[:2], xytext=(4,4), textcoords="offset points", fontsize=7,
-                                color="white" if self.export_dark_theme.value else "black")
+                index_args = (ax, pos, vals, labels, "white" if self.export_dark_theme.value else "black")
         if not monochrome:
             from matplotlib.ticker import FuncFormatter
             fig.colorbar(artist, ax=ax, label=self.scale.value + " " + intensity_label,
                          format=FuncFormatter(lambda value, _pos: format_intensity(value)))
         ax.set(xlabel="qx (1/nm)", ylabel="qy (1/nm)", aspect="equal", title=meta["spec"]["source"]["name"])
-        return self.finish_plot_png(fig)
+        return self.finish_plot_png(fig, index_args=index_args)
 
-    def finish_plot_png(self, fig):
+    def finish_plot_png(self, fig, index_args=None):
         background, foreground = ("black", "white") if self.export_dark_theme.value else ("white", "black")
         fig.set_facecolor(background)
         for axes in fig.axes:
@@ -3413,6 +3554,8 @@ Search never resamples the detector, changes XY sampling or adds strain. Coarser
                     axes.set_yticks([], minor=minor)
                 axes.xaxis.offsetText.set_visible(False)
                 axes.yaxis.offsetText.set_visible(False)
+        if index_args is not None:
+            draw_index_labels(*index_args)
         out = io.BytesIO()
         fig.savefig(out, format="png", facecolor=background, transparent=False)
         return out.getvalue()

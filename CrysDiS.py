@@ -7893,7 +7893,8 @@ class DisplaySettingsDialog:
             raw = self.simulator.kinematic_histogram_spots(state)[:, 2]
             settings = draft.display.diffraction
             limits = self.simulator.kinematic_contrast_limits(raw, settings)
-            centers, widths, counts, domain = intensity_histogram(raw, settings.histogram_log_x)
+            centers, widths, counts, edges = intensity_histogram(raw, settings.histogram_log_x)
+            domain = (float(edges[0]), float(edges[-1]))
             extent = list(settings.histogram_range or domain)
             if settings.histogram_log_x and extent[0] <= 0:
                 extent[0] = max(np.nextafter(0., 1.), min(domain[0], extent[1] / 10))
@@ -7916,8 +7917,10 @@ class DisplaySettingsDialog:
         self.histogram_note.set_text("")
         self.histogram.update_figure({
             "data": [{"type": "bar", "x": centers.tolist(), "y": counts.tolist(), "width": widths.tolist(),
-                      "customdata": [format_intensity(v) for v in centers], "marker": {"color": self.simulator.theme.primary},
-                      "hovertemplate": "Relative intensity: %{customdata}<br>Reflections: %{y}<extra></extra>"}],
+                      "customdata": [[format_intensity(low), format_intensity(high)]
+                                     for low, high in zip(edges[:-1], edges[1:])],
+                      "marker": {"color": self.simulator.theme.primary},
+                      "hovertemplate": "Bin range: %{customdata[0]} to %{customdata[1]}<br>Reflections: %{y}<extra></extra>"}],
             "layout": {"title": {"text": f"Panel {source.panel_id} reflection intensities", "font": {"size": 14}},
                        "paper_bgcolor": background, "plot_bgcolor": background, "font": {"color": contrast_text_color(background)},
                        "xaxis": {"type": "log" if settings.histogram_log_x else "linear", "range": axis_range,
