@@ -129,7 +129,7 @@ For an unattended run with explicit resources:
 python CrysDiS_batch.py jobs --output results --workers 8 --memory-mb 16384 --resume
 ```
 
-Quote paths containing spaces, including Windows paths. A directory selects its `.saed-job.json` files in filename order; explicit files, quoted wildcards, and existing `.saed.zip` projects are also accepted. Existing projects supply their experiment settings, not their old numerical results.
+Quote paths containing spaces, including Windows paths. A directory selects its `.saed-job.json` files in filename order; explicit files, quoted wildcards, and existing `.saed.zip` projects are also accepted. Existing projects supply their experiment settings, not their old numerical results. The file list is collected at startup, not watched continuously: jobs added later need a new runner invocation.
 
 Useful options:
 
@@ -138,9 +138,11 @@ Useful options:
 - `--memory-mb auto`: use 75% of currently available RAM at batch startup, including a detected Linux cgroup v2 memory limit. Explicit budgets can exceed the GUI's 10240 MB limit.
 - `--memory-mb unlimited`: explicitly disable the working-memory budget and worker memory guard. Atom, grid, slice, beam and scientific validation limits remain. This is not recommended for an unattended first run.
 - `--timeout-hours 6`: stop a job that exceeds six hours, log it, and proceed. The default is no timeout.
-- `--resume`: skip a matching successful job only when its saved result checksum still matches. Failed or interrupted jobs are retried.
+- `--resume`: skip a matching successful job only when its saved result checksum still matches. Failed or interrupted jobs are retried. For master-seed checkpoint jobs, verified completed configurations are reused too; only unfinished configurations run. The original invocation did not need `--resume` for checkpoints to be saved. Without this flag, work is calculated again into new outputs rather than overwriting earlier results.
 
 Jobs run **sequentially**, each in a fresh process. Multislice uses Dask workers with single-threaded BLAS; Bloch uses the requested BLAS thread count with one Dask worker. More workers are not always faster: memory bandwidth, matrix size and available parallel work can limit scaling. Concurrent multislice tasks can consume more memory.
+
+Workers are not a one-worker-per-configuration assignment: the runner processes checkpoint configurations sequentially. To run independent groups simultaneously on the same machine, use separate terminals with **different assigned configuration IDs and output folders**. Divide the total memory allowance between runners and leave space for the OS and preparation peaks; `auto` chooses a budget independently for each process and does not coordinate them. CPU utilization alone is not a reason to start more groups when physical RAM or the Windows commit limit is nearly full. Use the same build and master seed for all groups in one ensemble.
 
 Terminal output includes an ASCII progress bar beside each reported calculation stage, retaining the orientation/configuration counts. It advances at backend checkpoints, not continuously within an abTEM solve, and is not an estimate of remaining time. A separate **Batch** bar counts processed jobs, including failures and resume skips. Stage updates use separate lines so redirected output remains readable.
 

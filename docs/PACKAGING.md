@@ -2,7 +2,7 @@
 
 This document is for developers who want to build CrysDiS desktop packages.
 
-**v0.3.0 status (2026-12-01):** the Linux recipe now explicitly bundles the
+**v0.3.0 rebuild (2026-12-07):** the Linux recipe explicitly bundles the
 compatible Conda X11 libraries and enforces CAEN's confirmed glibc 2.34 target.
 The build environment is `crysdis-linux-build` on the new glibc 2.43 laptop. Read the
 [current Linux guide and old-laptop handoff](LINUX_PACKAGING_GUIDE.md) for build
@@ -10,9 +10,13 @@ commands and acceptance-test status. The earlier candidate that included host
 libraries requiring glibc 2.38 has been archived under `dist/previous-candidates/`.
 The destination is RHEL 9.9, x86_64, glibc 2.34. A binary-symbol audit is necessary
 but does not replace testing on the actual CAEN graphical desktop.
-The replacement's 348 ELF files require at most GLIBC_2.27; frozen solver/export
-checks and local headless-browser checks passed, including after extraction.
+See the Linux guide's dated verification record for the current archive checksum,
+ELF audit and extracted-package checks. Historical checks do not certify a rebuild.
 The Linux release remains browser-based, not a GTK/Qt native app.
+It includes `run_CrysDiS_batch.sh`, configuration checkpoints, resume, and partial/full
+merging without installing Python. Frozen checks now exercise these workflows and
+the current kinematic histogram/color defaults. Checkpoint version validation needs
+the abTEM, ASE, NumPy and SciPy distribution metadata in the bundle.
 
 Early frozen multiprocessing dispatch and desktop startup diagnostics are now
 implemented in source, but the reported Windows native-window regression is
@@ -154,7 +158,7 @@ dist\CrysDiS\CrysDiS.exe
 
 The build uses `assets\CrysDiS.ico` as the executable icon and bundles the full `assets\` folder, including `CrysDiS.ico` and `CrysDiS.png`.
 
-Keep all seven modules listed in `pyproject.toml` together, including
+Keep all eight modules listed in `pyproject.toml` together, including
 `CrysDiS_abtem.py`, `CrysDiS_abtem_backend.py` and `CrysDiS_startup.py`. Transfer
 untracked files as well as committed source. The current script checks basic
 imports and PyInstaller exit status, but the broader source/module/asset checks
