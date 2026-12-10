@@ -39,10 +39,27 @@ and system graphics libraries also matter. See
 Do not replace CAEN's system glibc or copy a private glibc into `_internal` as a fix.
 Changing the Conda environment does not downgrade the host glibc.
 
-## December 10 Release: Three.js Crystal Exports
+## December 10 Release: Animation Defaults
 
 Distribute `dist/CrysDiS-Linux-v0.3.0.tar.gz` (256.5 MiB) and its adjacent
 `.sha256` file. The release SHA-256 is:
+
+```text
+1ef455f143f8bbc7d765a158b29fe5e3faa12d3a8452db0132d1940cce068896
+```
+
+Animation opens with the panel's current diffraction method. For combos, the
+default follows each source panel. Both renderers start with Mild shading, and
+duration arrows select whole and half seconds without rounding saved timings.
+Only the animation module changed in the executable. The Linux environment,
+launcher, batch runner and scientific solvers are unchanged. Frozen solver and
+batch tests passed; all 348 ELF files passed the 2.34 ceiling (highest: 2.27).
+Build and browser checks are in `build/verification-v0.3.0-animation-defaults/`.
+The archive below is now in `dist/previous-candidates/before-animation-defaults/`.
+
+## Earlier December 10 Release: Three.js Crystal Exports
+
+Previous SHA-256:
 
 ```text
 a95597edd1edcce4e889b2141451d2bde29134309d0d865c167e6d087fa36371

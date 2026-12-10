@@ -793,7 +793,7 @@ class AnimationDialog:
         self.preview_bytes: bytes | None = None
         self.controls: list[Any] = []
         self.row_controls: list[Any] = []
-        self.shading_by_renderer = {"png": "none", "three": "mild"}
+        self.shading_by_renderer = {"png": "mild", "three": "mild"}
         self.last_renderer = "three"
         self.dialog = ui.dialog().props("persistent")
         self.dialog.client.on_disconnect(self.cancel)
@@ -846,7 +846,7 @@ class AnimationDialog:
                 self.occupancy_colors = self.control(ui.select(api.EXPORT_OCCUPANCY_COLOR_OPTIONS, value="panel",
                     label="Site occupancy colors").props("outlined dense"))
                 self.occupancy_colors.tooltip("Viewer-facing sectors represent site occupancy; gray is unoccupied. Panel settings preserves each panel's choice.")
-                self.method = self.control(ui.select(list(api.SIMULATION_METHODS), value=api.SIMULATION_METHOD_EWALD, label="Diffraction method").props("outlined dense"))
+                self.method = self.control(ui.select(list(api.SIMULATION_METHODS), label="Diffraction method").props("outlined dense"))
                 self.method.tooltip("Ewald uses the continuous viewing direction. Pymatgen uses the nearest integer zone; reflections may change abruptly during tilting.")
                 self.content = self.build_content_control()
                 self.format = self.control(ui.select({"gif": "GIF", "zip": "PNG sequence (ZIP)"}, value="gif", label="Export format", on_change=self.update_format).props("outlined dense"))
@@ -902,6 +902,8 @@ class AnimationDialog:
             self.dialog.open()
             return
         self.title.set_text(f"Animation: panel {self.controller.state.panel_id} / {self.controller.state.crystal_name}")
+        self.method.value = self.controller.simulator.diffraction_parameter(
+            "simulation_method", self.controller.state.display_settings.diffraction)
         self.dialog.open()
         await self.capture_start()
 
@@ -1018,7 +1020,9 @@ class AnimationDialog:
                         snap = ui.checkbox("Snap back view").bind_value(step, "snap_back").props("dense").classes("animation-snap")
                         snap.tooltip("Finish at the normal panel's fixed zero-roll zone view. Off uses the minimal-twist tilt.")
                         self.row_controls.append(snap)
-                    duration = ui.number("Duration", min=0.05, max=600, step=0.5, suffix="s").bind_value(step, "seconds").props("outlined dense").style("grid-area:duration")
+                    # Native steppers count from min; keep their origin at zero, not 0.05.
+                    duration = ui.number("Duration", min=0, max=600, step=0.5, suffix="s").bind_value(step, "seconds").props("outlined dense").style("grid-area:duration")
+                    duration.on("blur", lambda e: e.sender.set_value(max(0.05, e.sender.value or 0.05)), [])
                     self.row_controls.append(duration)
                     if step.kind != "hold":
                         easing = ui.select({"linear": "Constant", "smooth": "Ease in/out"}, label="Speed").bind_value(step, "easing").props("outlined dense").style("grid-area:easing")
@@ -1209,6 +1213,8 @@ class AnimationDialog:
 
 
 class ComboAnimationDialog(AnimationDialog):
+    PER_PANEL_METHOD = "Use each panel's method"
+
     @staticmethod
     def available_panel_ids(combo: Any) -> list[int]:
         sources = [state.panel_id for state in combo.selected_sources()]
@@ -1233,6 +1239,7 @@ class ComboAnimationDialog(AnimationDialog):
         self.participant_rows: dict[int, Any] = {}
         self.participant_labels: dict[int, Any] = {}
         super().__init__(self.source_controllers[self.source_ids[0]], api)
+        self.method.set_options([self.PER_PANEL_METHOD, *api.SIMULATION_METHODS], value=self.PER_PANEL_METHOD)
         self.show_crystal_name.value = True
         self.dialog.classes("combo-animation-dialog")
         self.filename.value = f"combo_C{combo.state.combo_id}_animation"
@@ -1317,6 +1324,7 @@ class ComboAnimationDialog(AnimationDialog):
             self.dialog.open()
             return
         self.title.set_text(f"Bound animation: combo C{self.combo.state.combo_id}")
+        self.method.value = self.PER_PANEL_METHOD
         self.dialog.open()
         await self.capture_start()
 
@@ -1336,7 +1344,7 @@ class ComboAnimationDialog(AnimationDialog):
                 state = controller.state
                 starts[panel_id] = self.api.orientation_frame(view if view is not None else state.view_vector,
                                                             roll if roll is not None else state.roll)
-                captured[panel_id] = export_snapshot(self.api, controller, self.method.value)
+                captured[panel_id] = export_snapshot(self.api, controller)
                 self.participant_labels[panel_id].set_text(f"Panel {panel_id}: {state.crystal_name}")
             self.controller = self.source_controllers[self.source_ids[0]]
             self.captured, self.starts = captured, starts
@@ -1406,7 +1414,8 @@ class ComboAnimationDialog(AnimationDialog):
         self.status.set_text("Preparing bound animation")
         try:
             ids = self.active_ids()
-            snapshots = {p: export_snapshot(self.api, self.captured[p], self.method.value) for p in ids}
+            override = None if self.method.value == self.PER_PANEL_METHOD else self.method.value
+            snapshots = {p: export_snapshot(self.api, self.captured[p], override) for p in ids}
             starts = {p: self.starts[p].copy() for p in ids}
             models = {p: snapshots[p].current_model for p in ids}
             segments = [] if start_only else compile_bound_motion(self.api, models, starts, copy.deepcopy(self.steps))
