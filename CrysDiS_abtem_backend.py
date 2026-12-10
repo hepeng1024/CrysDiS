@@ -80,7 +80,7 @@ class SimulationSpec:
     precession_mrad: float = 10.
     precession_steps: int = 12
     parametrization: str = "lobato"
-    sampling_angstrom: float = .1
+    sampling_angstrom: float = .05
     slice_angstrom: float = 1.
     projection: str = "finite"
     repeat_x: int = 3

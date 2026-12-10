@@ -4,6 +4,15 @@
 
 The easiest way to try CrysDiS is the hosted web app. However, it may be laggy and disconnect occasionally. The most robust way is to run the Python code directly (see Run From Source below). Desktop packages are useful when users want a double-click local app, which is convenient and performs better than the hosted web version.
 
+## abTEM and Citation
+
+CrysDiS uses **abTEM** (Python package/module: `abtem`) for dynamical electron-diffraction simulations, including multislice and Bloch-wave calculations. abTEM is included in CrysDiS's standard Python dependencies and the Linux desktop package.
+
+- [abTEM website and documentation](https://abtem.github.io/doc/intro.html)
+- **Madsen, J., & Susi, T. (2021).** "The abTEM code: transmission electron microscopy from first principles." *Open Research Europe*, **1**, 24. [DOI: 10.12688/openreseurope.13015.2](https://doi.org/10.12688/openreseurope.13015.2)
+
+We acknowledge Jacob Madsen, Toma Susi, and the abTEM contributors. Please cite Madsen and Susi (2021) when reporting results obtained using CrysDiS's abTEM-based simulations.
+
 ## Introduction Slides
 
 A short visual introduction to CrysDiS is available here:
@@ -144,7 +153,7 @@ Hover text and color bars label normalized intensities **I / direct beam** and u
 
 The histogram below the diffraction plot counts raw pixels (integrated reflections in spot views). Drag horizontally to zoom and set minimum/maximum contrast limits; double-click or enable **Auto contrast** to restore the full range. Auto uses unblurred data extrema, including the direct beam even when hidden; logarithmic contrast uses the smallest positive intensity. **Gaussian blur** smooths the displayed detector pixels without changing the histogram, automatic limits, hover intensities or saved numerical data. There is no manual Display floor. Display clipping does not simulate detector dose, noise or a physical saturation capacity.
 
-**Auto square-pixel search** targets approximate cropped detector grids from **128 x 128** (default) through 4096 x 4096 by choosing integer Repeat X/Y. It does not upscale the image or change XY sampling. The summary reports the actual detector dimensions/total pixels, dKx/dKy, visible q ranges, electron wavelength and antialias limits. The FFT calculation grid is larger than the angularly cropped detector image. See **Simulation methods and units** in the workspace for the relationships and convergence cautions.
+**Auto square-pixel search** targets approximate cropped detector grids from **128 x 128** (default) through 4096 x 4096 by choosing integer Repeat X/Y. It does not upscale the image or change XY sampling. New multislice experiments default to **0.05 angstrom** XY sampling; saved jobs retain their own sampling. The summary reports the actual detector dimensions/total pixels, dKx/dKy, visible q ranges, electron wavelength and antialias limits. The FFT calculation grid is larger than the angularly cropped detector image. See **Simulation methods and units** in the workspace for the relationships and convergence cautions and the definition of **SAED (Selected Area Electron Diffraction)**.
 
 Diffraction hover text uses three decimal places and scientific notation for nonzero intensities below 0.01; raw saved arrays are unchanged. **Indices** also works in detector-pixel view and PNG exports: it labels indexed Bragg positions with positive intensity, not arbitrary diffuse pixels. Coincident projected reflections share a label.
 
@@ -188,7 +197,7 @@ When **Auto square-pixel search** misses its target by more than 5% in either di
 
 Standard installs and Docker images now include abTEM 1.0.11, ASE, Dask and threadpoolctl. For desktop builds, install `.[package]` before packaging; this also installs PyInstaller, its maintained hooks and pywebview. PyInstaller follows imports in the build environment, not `requirements.txt` directly. Both packaging scripts require abTEM and include its parameter tables, configuration, source files and version metadata. The macOS workflow tests small Bloch-wave and multislice calculations inside the packaged executable before publishing the artifact. Native UI and download-dialog behavior still require testing on each target OS. Docker/Render no longer needs `CRYSDIS_ABTEM=1`; standard builds include the larger dependency set, and cloud calculations must fit the server's actual CPU/RAM. The old `.[abtem]` installation spelling is retained as a compatibility alias.
 
-Reference: [abTEM documentation](https://abtem.github.io/doc/intro.html).
+For the module documentation and paper reference, see [abTEM and Citation](#abtem-and-citation).
 
 ### Crystal Viewer
 
