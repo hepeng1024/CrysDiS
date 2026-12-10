@@ -158,8 +158,8 @@ dist\CrysDiS\CrysDiS.exe
 
 The build uses `assets\CrysDiS.ico` as the executable icon and bundles the full `assets\` folder, including `CrysDiS.ico` and `CrysDiS.png`.
 
-Keep all eight modules listed in `pyproject.toml` together, including
-`CrysDiS_abtem.py`, `CrysDiS_abtem_backend.py` and `CrysDiS_startup.py`. Transfer
+Keep all modules listed in `pyproject.toml` together, including
+`CrysDiS_abtem.py`, `CrysDiS_abtem_backend.py`, `CrysDiS_scene.py` and `CrysDiS_startup.py`. Transfer
 untracked files as well as committed source. The current script checks basic
 imports and PyInstaller exit status, but the broader source/module/asset checks
 must be performed separately or restored to the recipe. It collects abTEM
@@ -241,7 +241,7 @@ in the executable's Python archive, including the animation code loaded when an
 export dialog opens. Users do not need separate Python source files to run it.
 NiceGUI's scene/sortable assets, pymatgen/spglib data and libraries, and
 periodictable's scattering coefficients are bundled as well. The module list also
-includes `CrysDiS_abtem.py`, `CrysDiS_abtem_backend.py`, and
+includes `CrysDiS_abtem.py`, `CrysDiS_abtem_backend.py`, `CrysDiS_scene.py`, and
 `CrysDiS_startup.py`. The current Linux packer collects abTEM data/dependencies and
 dispatches frozen worker processes before importing the UI.
 
@@ -338,6 +338,7 @@ CrysDiS.py
 CrysDiS_animation.py
 CrysDiS_markers.py
 CrysDiS_views.py
+CrysDiS_scene.py
 CrysDiS_abtem.py
 CrysDiS_abtem_backend.py
 tests/smoke_abtem_bundle.py

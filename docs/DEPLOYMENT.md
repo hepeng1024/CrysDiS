@@ -91,6 +91,30 @@ source file in the container, not a missing pip dependency or a glibc problem.
 
 For the web deployment, keep desktop-only dependencies such as `pywebview` and packaging-only dependencies such as `pyinstaller` out of the normal web/runtime dependency path when possible. They can remain in optional packaging dependencies for desktop builds.
 
+### 3D Specimen Compatibility
+
+On December 9, 2026, the public Render page reported NiceGUI 3.19.0, while the
+Linux release used 3.14.0. A local browser test reproduced the outline-only
+specimen on 3.19: the old custom renderer expected a default `nicegui-scene`
+export and raw meshes in `scene.objects`. The newer version uses named exports,
+object records containing `mesh`, and asynchronous mesh creation. This was a
+browser integration failure, not missing atoms in abTEM's results.
+
+`CrysDiS_scene.py` adapts both interfaces, including pending object creation and
+objects removed during a redraw. The specimen renderer, 3D PNG export, resource
+cleanup, crystal occupancy sectors and markers use the adapter. Include this
+new module in Git and the Docker image; the explicit `COPY` and package module
+lists have been updated. Rebuild/redeploy after transferring the source changes.
+Previously packaged executables do not receive source fixes automatically.
+
+`python scripts/check_scene_browser.py` exercises the renderer and actual
+Prepare/Interactive 3D workflow with an isolated profile and local server.
+It requires Playwright and Chrome (override `CRYSDIS_TEST_CHROME` for another
+executable path). Screenshots and logs go to `build/scene-browser-<version>`.
+The check passed on Linux Chrome with NiceGUI 3.14.0 and 3.19.0, including PNG
+export, rotation, desktop/mobile canvas checks and zero browser errors.
+Actual Windows/WebView2 and redeployed Render verification remain separate checks.
+
 A recommended `pyproject.toml` dependency layout is:
 
 ```toml

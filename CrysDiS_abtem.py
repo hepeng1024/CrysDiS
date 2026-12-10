@@ -30,6 +30,7 @@ from plotly.colors import get_colorscale, unlabel_rgb
 from nicegui import app, ui
 
 import CrysDiS_abtem_backend as backend
+from CrysDiS_scene import THREE_SCENE_IMPORT, THREE_SCENE_OBJECTS
 
 _JOB_SLOT = threading.BoundedSemaphore(1)
 _JOBS = weakref.WeakSet()
@@ -169,8 +170,7 @@ class SpecimenScene(ui.scene):
         # A second render pass shares the WebGL context but not the specimen's
         # zoom, translation or depth buffer. Nothing is added to the atom model.
         ui.run_javascript(f"""
-            const {{default: SceneLib}} = await import('nicegui-scene');
-            const {{THREE}} = SceneLib;
+            {THREE_SCENE_IMPORT}
             const scene = getElement({self.id});
             if (!scene?.renderer || scene.saedAxes) return;
             const renderer = scene.renderer;
@@ -274,10 +274,12 @@ class SpecimenScene(ui.scene):
     async def wait_ready(self):
         batch_id = self.atom_batch["id"] if self.atom_batch else None
         ready = await ui.run_javascript(f"""
+            {THREE_SCENE_OBJECTS}
             const scene = getElement({self.id}), ids = {json.dumps(list(self.objects))};
             const batch = {json.dumps(batch_id)}, start = performance.now();
-            while (!scene?.is_initialized || !ids.every(id => scene.objects.has(id)) ||
-                   (batch && !scene.objects.get(batch)?.userData.saedAtoms) || scene.camera_tween?.isPlaying()) {{
+            while (!scene?.renderer || scene.is_initialized === false ||
+                   !ids.every(id => sceneMesh(scene.objects.get(id)) && !scene.objects.get(id).ready_promise) ||
+                   (batch && !sceneMesh(scene.objects.get(batch))?.userData.saedAtoms) || scene.camera_tween?.isPlaying()) {{
                 if (performance.now()-start > 20000) return false;
                 await new Promise(resolve => setTimeout(resolve, 20));
             }}
@@ -321,10 +323,9 @@ class SpecimenScene(ui.scene):
         await self.wait_ready()
         options = dict(edge=round(6*dpi), background=background, transparent=bool(transparent), hideAxes=bool(hide_axes))
         result = await ui.run_javascript(f"""
-            const {{default: SceneLib}} = await import('nicegui-scene');
-            const {{THREE}} = SceneLib;
+            {THREE_SCENE_IMPORT}
             const scene = getElement({self.id}), opts = {json.dumps(options)};
-            if (!scene?.renderer || !scene.camera || !scene.is_initialized)
+            if (!scene?.renderer || !scene.camera || scene.is_initialized === false)
                 return {{error:'The specimen renderer is not ready. Open Specimen and try again.'}};
             const renderer = scene.renderer, gl = renderer.getContext();
             if (gl.isContextLost()) return {{error:'WebGL context lost. Reload the specimen before exporting.'}};
@@ -417,16 +418,16 @@ class SpecimenScene(ui.scene):
         if self.atom_batch is None and not self.atom_sectors:
             return
         ui.run_javascript(f"""
-            const {{default: SceneLib}} = await import('nicegui-scene');
-            const {{THREE}} = SceneLib;
+            {THREE_SCENE_IMPORT}
+            {THREE_SCENE_OBJECTS}
             const scene = getElement({self.id});
             {self.sector_script}
             for (const [id, sectors] of Object.entries({json.dumps(self.atom_sectors)})) {{
-                const atom = scene?.objects.get(id);
+                const atom = await readySceneMesh(scene, id);
                 if (atom) applyOccupancySectors(atom, sectors);
             }}
             const batch = {json.dumps(self.atom_batch)};
-            const group = batch && scene?.objects.get(batch.id);
+            const group = batch && await readySceneMesh(scene, batch.id);
             if (group && !group.userData.saedAtoms) {{
                 const decode = (text, Type) => {{
                     const binary = atob(text), bytes = new Uint8Array(binary.length);
@@ -515,9 +516,10 @@ class SpecimenScene(ui.scene):
     def clear(self):
         # NiceGUI removes objects but does not dispose their GPU resources.
         ui.run_javascript(f"""
+            {THREE_SCENE_OBJECTS}
             const scene = getElement({self.id});
             const geometries = new Set(), materials = new Set();
-            scene?.objects.forEach(object => object.traverse(child => {{
+            scene?.objects.forEach(object => sceneMesh(object)?.traverse(child => {{
                 if (child.isInstancedMesh) child.dispose();
                 if (child.geometry) geometries.add(child.geometry);
                 if (child.material) materials.add(child.material);
