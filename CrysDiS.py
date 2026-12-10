@@ -7,10 +7,23 @@ if __name__ == "__main__":
     import multiprocessing
     multiprocessing.freeze_support()
     import sys
+    from pathlib import Path
     if sys.argv[1:2] == ["--startup-error"]:
         from CrysDiS_startup import recovery_dialog
         recovery_dialog(sys.argv[2])
         raise SystemExit
+    if sys.argv[1:2] == ["--abtem-worker"]:
+        from CrysDiS_abtem_backend import worker_main
+        raise SystemExit(worker_main(sys.argv[2]))
+    if sys.argv[1:2] == ["--batch-worker"]:
+        from CrysDiS_batch import worker_main
+        raise SystemExit(worker_main(sys.argv[2]))
+    if sys.argv[1:2] == ["--batch"]:
+        from CrysDiS_batch import main as batch_main
+        raise SystemExit(batch_main(sys.argv[2:]))
+    if getattr(sys, "frozen", False) and Path(sys.executable).stem.casefold() == "crysdis_batch":
+        from CrysDiS_batch import main as batch_main
+        raise SystemExit(batch_main(sys.argv[1:]))
     stage("Importing application")
 
 import asyncio
@@ -41,11 +54,6 @@ from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
-
-if __name__ == "__main__" and sys.argv[1:2] == ["--abtem-worker"]:
-    from CrysDiS_abtem_backend import worker_main
-    worker_main(sys.argv[2])
-    raise SystemExit
 
 import numpy as np
 from nicegui import app, core, native, ui

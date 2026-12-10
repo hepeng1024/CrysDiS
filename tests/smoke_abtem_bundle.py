@@ -20,7 +20,15 @@ def check_bundle(executable: Path) -> None:
         root = Path(directory)
         env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
                    NUMBA_NUM_THREADS="1", XDG_DATA_HOME=str(root / "data"),
+                   XDG_STATE_HOME=str(root / "state"), MPLCONFIGDIR=str(root / "matplotlib"),
                    NUMBA_CACHE_DIR=str(root / "numba-cache"))
+        if os.name == "nt":
+            env.update(LOCALAPPDATA=str(root / "local"), WIN_PD_OVERRIDE_LOCAL_APPDATA=str(root / "local"),
+                       USERPROFILE=str(root), APPDATA=str(root / "roaming"))
+            env["PATH"] = os.pathsep.join(str(Path(os.environ["SYSTEMROOT"]) / directory)
+                                          for directory in ("System32", ""))
+            for variable in ("PYTHONHOME", "PYTHONPATH", "CONDA_PREFIX"):
+                env.pop(variable, None)
         # Both parameter tables, Numba compilation, and the two solvers must work frozen.
         for method in ("bloch", "multislice"):
             for parametrization in ("lobato", "kirkland"):

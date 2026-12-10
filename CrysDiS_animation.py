@@ -20,6 +20,7 @@ import numpy as np
 from nicegui import ui
 from PIL import GifImagePlugin, Image, ImageColor, ImageDraw, ImageFont
 from scipy.spatial.transform import Rotation
+from CrysDiS_scene import THREE_SCENE_IMPORT
 
 RENDER_LOCK = threading.Lock()
 PREVIEW_MAX_FPS = 10
@@ -626,9 +627,7 @@ def three_scene_data(api: Any, controller: Any, occupancy_colors: str = "panel")
     return data
 
 
-THREE_RENDERER_SCRIPT = r"""
-const {default: SceneLib} = await import('nicegui-scene');
-const {THREE} = SceneLib;
+THREE_RENDERER_SCRIPT = THREE_SCENE_IMPORT + r"""
 __OCCUPANCY_MATERIAL__
 __CRYSTAL_MARKERS__
 const scene = new THREE.Scene();

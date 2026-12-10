@@ -95,11 +95,9 @@ For a new laptop or a handoff to another Codex session, use the [Windows packagi
 
 **Before the next Windows release:** read the handoff's [native-startup regression section](WINDOWS_PACKAGING_HANDOFF.md#native-startup-regression-required-before-the-next-build). A recipient could run v0.1.4 but not show v0.2.1's native window, even though its localhost interface worked. Early multiprocessing dispatch, per-process diagnostics and shown/loaded timeout recovery are now implemented in `CrysDiS.py` and `CrysDiS_startup.py`. Preserve and test them; they are not an affected-machine-verified fix. The old ZIPs are diagnostic references, not reusable abTEM runtime bundles.
 
-The current `package_windows.ps1` is a minimal abTEM-aware builder. It does not
-implement the historical `-VerifyOnly`, full preflight or frozen-archive checks.
-The Windows agent should add and test the missing checks there, using the
-updated handoff. Build with Windows Python, not the Linux environment, and
-retain Windows native-window behavior rather than the Linux browser-only entry.
+Use Windows x64 Python 3.12. The main build entry is `package_windows.ps1`.
+It builds the windowed `CrysDiS.exe` and the console-based `CrysDiS_batch.exe`
+with a shared runtime. Both read the local modules declared in `pyproject.toml`.
 
 From Windows PowerShell in this folder, create and activate an environment:
 
@@ -142,12 +140,11 @@ Build the Windows package:
 .\package_windows.ps1
 ```
 
-If PowerShell has not activated the desired environment, point the script at a specific interpreter:
+If PowerShell has Conda available and `crysdis` is inactive, run the entire
+build in that environment:
 
 ```powershell
-$env:PYTHON = (python -c "import sys; print(sys.executable)").Trim()
-.\package_windows.ps1
-Remove-Item Env:\PYTHON
+conda run -n crysdis --no-capture-output powershell.exe -NoProfile -Command '$env:PYTHON = (Get-Command python).Source; .\package_windows.ps1'
 ```
 
 The output appears at:
@@ -158,25 +155,24 @@ dist\CrysDiS\CrysDiS.exe
 
 The build uses `assets\CrysDiS.ico` as the executable icon and bundles the full `assets\` folder, including `CrysDiS.ico` and `CrysDiS.png`.
 
-Keep all modules listed in `pyproject.toml` together, including
-`CrysDiS_abtem.py`, `CrysDiS_abtem_backend.py`, `CrysDiS_scene.py` and `CrysDiS_startup.py`. Transfer
-untracked files as well as committed source. The current script checks basic
-imports and PyInstaller exit status, but the broader source/module/asset checks
-must be performed separately or restored to the recipe. It collects abTEM
-resources and metadata; run the real packaged solver smoke test before release.
+The build checks that Tcl/Tk can load in the build account, compiles and imports all declared modules, validates the empty
+`packaging/custom_crystals_local.json`, checks each executable's embedded code
+against the checkout, and runs four abTEM worker calculations. App data stays in
+the user's profile. Keep current source, packaging helpers, assets and tests
+together when moving the checkout.
 
-The script currently collects the root `custom_crystals_local.json`. For the
-public release, change that source to the dedicated empty
-`packaging/custom_crystals_local.json`, keeping destination `.`. Check the
-resulting `_internal/custom_crystals_local.json`; do not delete personal data
-from the root seed or AppData to prepare a clean release.
+After the verified build, create the ZIP and SHA-256 file, extract the ZIP into
+a fresh folder, and run the distribution checks from the same build environment.
+Replace `C:\QA\CrysDiS` with the actual extracted app folder.
 
-`requirements.txt` lists runtime dependencies; the `.[package]` extra in `pyproject.toml` also installs PyInstaller and pywebview for Windows desktop builds. The source `.py` files are compiled into the executable's Python archive and do not need to be copied beside the distributed executable.
+```powershell
+python packaging/windows_archive.py
+.\package_windows.ps1 -VerifyOnly -Bundle 'C:\QA\CrysDiS'
+python tests/smoke_windows_batch.py 'C:\QA\CrysDiS\CrysDiS_batch.exe'
+```
 
-Do not pass `-VerifyOnly` to the current script; that mode is not implemented.
-Run the checks documented in the Windows handoff, including
-`python tests/smoke_abtem_bundle.py dist/CrysDiS/CrysDiS.exe`, and repeat against
-a freshly extracted ZIP. A separate Windows native-window test is required.
+Open the extracted GUI on Windows and check the native window and exports.
+The handoff describes the original recipient's missing-window report.
 
 For distribution, zip the whole folder:
 
@@ -190,9 +186,8 @@ Do not share only `CrysDiS.exe`, because the `--onedir` executable needs the bun
 
 The December 3 v0.3.0 rebuild also includes `run_CrysDiS_batch.sh` for headless
 SAED queues, with the bundled Python/abTEM runtime and no browser requirement.
-See [the batch guide](SAED_BATCH_GUIDE.md). This is wired into the Linux entry
-point; Windows/macOS builders must add equivalent early `--batch` and
-`--batch-worker` dispatch before claiming standalone batch support there.
+The Windows package supplies its own console executable for these jobs.
+See [the batch guide](SAED_BATCH_GUIDE.md).
 
 For the new-laptop walkthrough, previous Linux failure modes, and a ready-to-use
 Codex handoff, see the [Linux Packaging Guide](LINUX_PACKAGING_GUIDE.md).

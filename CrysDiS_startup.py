@@ -25,6 +25,9 @@ def desktop_enabled() -> bool:
 
 
 class _LogStream:
+    def isatty(self) -> bool:
+        return False
+
     def write(self, message: str) -> int:
         if message.strip():
             _logger.error("%s", message.rstrip())
