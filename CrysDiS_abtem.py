@@ -1050,7 +1050,8 @@ def static_specimen_png(meta, colors, repeat_colors, *, background="#000000", tr
     padding = max(8, round(size / 100))
     preview, repeat = meta["preview"], specimen_repeat_preview(meta)
     schematic = static_specimen_is_schematic(meta)
-    schematic_font = findfont("DejaVu Sans:weight=bold") if schematic else None
+    schematic_font = findfont("DejaVu Sans:weight=bold")
+    dimension_font = ImageFont.truetype(schematic_font, max(16, size // 50))
     if schematic and repeat is None:
         raise ValueError("Repeating cell unavailable; Prepare again for the schematic preview.")
     full_model, full_colors = (repeat, repeat_colors) if schematic else (preview, colors)
@@ -1104,9 +1105,16 @@ def static_specimen_png(meta, colors, repeat_colors, *, background="#000000", tr
         if not hide_axes:
             plot_bottom -= padding + sum(draw.textbbox((0, 0), text, font=font, anchor="lt")[3]
                                          for text in captions) + (len(captions) - 1) * padding
-        scale = min((w - 4 * padding) / (high[0] - low[0] + .09),
+        thickness_label = None
+        dimension_width = 0
+        if axes == (1, 2) and not hide_axes:
+            thickness_label = f"{np.linalg.norm(frame_cell[2]):.6g} nm"
+            label_box = draw.textbbox((0, 0), thickness_label, font=dimension_font, anchor="lt")
+            # Reserve a label gutter independently of the cell's aspect ratio.
+            dimension_width = label_box[2] + size / 60 + 2 * padding + max(3, size / 240)
+        scale = min((w - 4 * padding - dimension_width) / (high[0] - low[0] + .09),
                     (plot_bottom - plot_top) / (high[1] - low[1] + .09))
-        offset = np.array([w / 2, (plot_top + plot_bottom) / 2]) - (low + high) / 2 * [scale, -scale]
+        offset = np.array([(w - dimension_width) / 2, (plot_top + plot_bottom) / 2]) - (low + high) / 2 * [scale, -scale]
         projected = xy * [scale, -scale] + offset
         bits = list(product((0, 1), repeat=3))
         for i, a in enumerate(bits):
@@ -1211,16 +1219,20 @@ def static_specimen_png(meta, colors, repeat_colors, *, background="#000000", tr
                     inset_label(f"\u00d7\n{repeats[1]}",
                                 (repeat_low[0] + padding, repeat_high[1] + gap,
                                  repeat_high[0] - padding, frame_high[1] - padding))
-                else:
-                    center = (frame_low[0] + frame_high[0]) / 2
-                    dot_radius = max(1, size / 600)
-                    top = repeat_high[1] + gap
-                    for i in range(3):
-                        y = top + dot_radius * (1 + 3 * i)
-                        draw.ellipse((center - dot_radius, y - dot_radius, center + dot_radius, y + dot_radius), fill=text_color)
-                    inset_label(f"{np.linalg.norm(frame_cell[2]):.6g} nm",
-                                (frame_low[0] + padding, top + 10 * dot_radius,
-                                 frame_high[0] - padding, frame_high[1] - padding))
+            if thickness_label is not None:
+                frame_low, frame_high = projected.min(0), projected.max(0)
+                top, bottom = frame_low[1], frame_high[1]
+                arrow_x = frame_high[0] + radius + padding
+                head_height = min(max(4, size / 150), (bottom - top) / 3)
+                head_width = min(max(3, size / 240), (bottom - top) / 3)
+                stroke = max(1, round(size / 600))
+                draw.line([(arrow_x, top), (arrow_x, bottom)], fill=text_color, width=stroke)
+                draw.line([(arrow_x - head_width, top + head_height), (arrow_x, top),
+                           (arrow_x + head_width, top + head_height)], fill=text_color, width=stroke)
+                draw.line([(arrow_x - head_width, bottom - head_height), (arrow_x, bottom),
+                           (arrow_x + head_width, bottom - head_height)], fill=text_color, width=stroke)
+                draw.text((arrow_x + head_width + padding, (top + bottom - label_box[3]) / 2),
+                          thickness_label, font=dimension_font, fill=text_color, anchor="lt")
             bottom = h - padding
             for text in reversed(captions):
                 draw.text((padding, bottom), text, font=font, fill=text_color, anchor="lb")

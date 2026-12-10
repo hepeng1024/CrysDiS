@@ -52,6 +52,7 @@ from nicegui import app, core, native, ui
 # Register event/marker dragging before NiceGUI builds the initial page's import map.
 from nicegui.elements import sortable as _sortable
 from CrysDiS_views import DisplayPresetStore
+from CrysDiS_scene import THREE_SCENE_IMPORT, THREE_SCENE_OBJECTS
 from CrysDiS_markers import (CrystalMarker, MarkerEditor, THREE_MARKERS_SCRIPT,
                             marker_geometry, marker_extent_points, marker_hidden_atom_indices,
                             validate_markers, clean_coordinate, point_text, coordinate_grid_geometry,
@@ -2495,20 +2496,21 @@ class CrystalScene(ui.scene):
         if not self.marker_groups:
             return
         self.client.run_javascript(
-            "const {default: SceneLib} = await import('nicegui-scene'); const {THREE} = SceneLib;\n"
+            THREE_SCENE_IMPORT + THREE_SCENE_OBJECTS
             + THREE_MARKERS_SCRIPT + f"\nconst component = getElement({self.id});\n"
             + "const sphereMaterial = (color, opacity) => new THREE.MeshPhongMaterial({color, opacity, transparent:true});\n"
             + f"for (const [id, markers] of Object.entries({json.dumps(self.marker_groups)})) {{\n"
-              " const group = component?.objects?.get(id);\n"
+              " const group = await readySceneMesh(component, id);\n"
               " if (group && !group.userData.crysdisMarkers) {addCrystalMarkers(THREE, group, markers, sphereMaterial); group.userData.crysdisMarkers = true;}\n"
               "}\n")
 
     def clear(self):
         if self.marker_groups:
             self.client.run_javascript(f"""
+                {THREE_SCENE_OBJECTS}
                 const component = getElement({self.id});
                 for (const id of {json.dumps(list(self.marker_groups))}) {{
-                    component?.objects?.get(id)?.traverse(o => {{
+                    sceneMesh(component?.objects?.get(id))?.traverse(o => {{
                         o.geometry?.dispose(); o.material?.map?.dispose(); o.material?.dispose();
                     }});
                 }}
@@ -2520,10 +2522,10 @@ class CrystalScene(ui.scene):
         if not self.atom_sectors:
             return
         self.client.run_javascript(
-            "const {default: SceneLib} = await import('nicegui-scene'); const {THREE} = SceneLib;\n"
+            THREE_SCENE_IMPORT + THREE_SCENE_OBJECTS
             + THREE_OCCUPANCY_SCRIPT + f"\nconst component = getElement({self.id});\n"
             + f"for (const [id, sectors] of Object.entries({json.dumps(self.atom_sectors)})) {{\n"
-              "    const mesh = component?.objects?.get(id);\n"
+              "    const mesh = await readySceneMesh(component, id);\n"
               "    if (mesh) applyOccupancySectors(mesh, sectors);\n"
               "}\n")
 
