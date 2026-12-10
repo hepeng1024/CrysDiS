@@ -54,7 +54,7 @@ Copy each computer's **checkpoints folder** into a separate directory on one mac
 python CrysDiS_batch.py --merge-checkpoints results-A/checkpoints results-B/checkpoints results-C/checkpoints results-D/checkpoints --output combined.saed.zip
 ```
 
-The rebuilt packaged launcher accepts the same commands, without a separate Python installation:
+For the Linux package, run the same merge with its bundled launcher:
 
 ```bash
 ./run_CrysDiS_batch.sh --merge-checkpoints results-A/checkpoints results-B/checkpoints --output combined.saed.zip
@@ -82,6 +82,29 @@ Version-3 jobs require the updated runner. Existing packaged releases must be re
 
 ## Set Up the Calculation Computer
 
+### Extracted Windows v0.3.0 Package
+
+Extract the entire ZIP. Open PowerShell in the extracted `CrysDiS` folder,
+which contains `CrysDiS_batch.exe`, `CrysDiS.exe` and the shared `_internal`
+folder. The console executable includes Python and abTEM. These examples use
+jobs and results folders under the current user's Documents folder.
+
+```powershell
+.\CrysDiS_batch.exe --help
+.\CrysDiS_batch.exe "$env:USERPROFILE\Documents\SAED jobs" --output "$env:USERPROFILE\Documents\SAED results" --workers 4 --memory-mb 4096 --resume
+```
+
+The terminal shows queue progress and accepts Ctrl+C to stop a run. Use the
+same output folder and `--resume` to continue. For example, after copying the
+checkpoint folders from two computers into a working directory, run this from
+the extracted `CrysDiS` folder with the paths adjusted for your files.
+
+```powershell
+.\CrysDiS_batch.exe --merge-checkpoints "D:\SAED\results-A\checkpoints" "D:\SAED\results-B\checkpoints" --output "D:\SAED\combined.saed.zip"
+```
+
+Open `CrysDiS.exe` and choose **Dynamical SAED > Open** to inspect a result.
+
 ### Extracted Linux v0.3.0 Package
 
 The rebuilt Linux package includes Python and abTEM. No separate Python/Conda
@@ -99,9 +122,8 @@ equivalent executable command is `./CrysDiS --batch ...`; prefer the shell
 launcher because it sets up the bundled runtime libraries. It does not open the
 GUI or render a specimen. Use `./run_CrysDiS.sh` separately to analyze results.
 
-Earlier v0.3.0 candidates without `run_CrysDiS_batch.sh` do not provide this
-entry point. Windows/macOS builds need equivalent early batch/worker dispatch
-and their own verification; this Linux launcher cannot be used on those OSes.
+For older Linux candidates, check that the extracted folder contains
+`run_CrysDiS_batch.sh` before following these commands.
 
 ### Source Installation (Any Supported OS)
 
@@ -113,7 +135,7 @@ python -m pip install -e .
 python -m pip check
 ```
 
-The requirements include abTEM, NumPy, ASE, Dask, threadpoolctl and psutil. The runner itself never imports NiceGUI or launches a browser. Running the `.py` source requires a regular Python environment; the rebuilt Linux launcher above uses its bundled interpreter instead.
+The source runner uses Python with abTEM, NumPy, ASE, Dask, threadpoolctl and psutil. The packaged Windows and Linux launchers use their bundled interpreters.
 
 ## Run the Queue
 
