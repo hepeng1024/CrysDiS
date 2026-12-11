@@ -29,20 +29,19 @@ https://crysdis.onrender.com
 
 ## Download Desktop Packages
 
-Download desktop packages from the GitHub **Releases** page, choosing the asset for your operating system. The current Linux build is **v0.3.0**, including abTEM and a standalone headless batch runner. Windows/macOS release availability is independent; do not use a Linux archive on those systems.
+**CrysDiS v0.3.0** is available for Windows, Linux (x86_64), and macOS (Apple silicon). Download the archive for your operating system from [GitHub Releases](https://github.com/hepeng1024/CrysDiS/releases).
 
 Release assets:
 
 ```text
-CrysDiS-Windows-v0.2.1.zip
+CrysDiS-Windows-v0.3.0.zip
 CrysDiS-Linux-v0.3.0.tar.gz
-CrysDiS-Linux-v0.3.0.tar.gz.sha256
-CrysDiS-macOS-arm64-v0.2.1.zip
+CrysDiS-macOS-arm64-v0.3.0.zip
 ```
 
 ### Windows
 
-1. Download `CrysDiS-Windows-v0.2.1.zip`.
+1. Download `CrysDiS-Windows-v0.3.0.zip`.
 2. Before extracting, right-click the zip file → Properties → General → Unblock → Apply → OK.
 3. Extract/unzip the folder.
 4. Open the extracted `CrysDiS` folder.
@@ -86,7 +85,7 @@ The runner asks for CPU workers and memory budget in an interactive terminal. It
 
 ### macOS
 
-1. Download `CrysDiS-macOS-arm64-v0.2.1.zip`.
+1. Download `CrysDiS-macOS-arm64-v0.3.0.zip`.
 2. Unzip it.
 3. Double-click:
 
