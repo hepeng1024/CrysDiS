@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=CrysDiS
+Comment=Crystal structure and dynamical electron diffraction
+Exec=sh -c "exec \"$(dirname \"$1\")/run_CrysDiS.sh\"" sh %k
+Icon=CrysDiS
+Terminal=true
+Categories=Education;Science;
+StartupNotify=true

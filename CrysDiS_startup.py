@@ -25,12 +25,15 @@ def desktop_enabled() -> bool:
 
 
 class _LogStream:
+    def __init__(self, level: int):
+        self.level = level
+
     def isatty(self) -> bool:
         return False
 
     def write(self, message: str) -> int:
         if message.strip():
-            _logger.error("%s", message.rstrip())
+            _logger.log(self.level, "%s", message.rstrip())
         return len(message)
 
     def flush(self) -> None:
@@ -62,9 +65,9 @@ def initialize() -> None:
     logging.getLogger().addHandler(handler)
     # Windowed PyInstaller executables have no standard streams.
     if sys.stdout is None:
-        sys.stdout = _LogStream()
+        sys.stdout = _LogStream(logging.INFO)
     if sys.stderr is None:
-        sys.stderr = _LogStream()
+        sys.stderr = _LogStream(logging.ERROR)
     previous_hook = sys.excepthook
 
     def exception_hook(kind, value, traceback):
@@ -206,16 +209,81 @@ def show_failure(message: str) -> bool:
     return True
 
 
+def _download_zone(path: Path) -> str:
+    """Read only ZoneId. The same stream can contain private download URLs."""
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return "missing file"
+    except OSError:
+        return "unknown"
+    try:
+        with open(f"{path}:Zone.Identifier", "rb") as stream:
+            for line in stream.read(4096).splitlines():
+                key, _, value = line.partition(b"=")
+                if key.strip().lower() == b"zoneid" and value.strip().isdigit():
+                    return value.strip().decode("ascii")
+    except FileNotFoundError:
+        return "no mark observed"
+    except OSError:
+        pass
+    return "unknown"
+
+
+def _windows_assembly_zones() -> dict[str, str]:
+    """Record the packaged GUI's managed dependencies without changing any files."""
+    if sys.platform != "win32" or not hasattr(sys, "_MEIPASS"):
+        return {}
+    config = Path(sys.executable + ".config")
+    try:
+        stage(f"GUI configuration {config.name} present={config.is_file()}")
+    except OSError:
+        stage(f"Could not check {config.name}")
+    internal = Path(sys._MEIPASS)
+    assemblies = (
+        internal / "pythonnet/runtime/Python.Runtime.dll",
+        internal / "webview/lib/Microsoft.Web.WebView2.Core.dll",
+        internal / "webview/lib/Microsoft.Web.WebView2.WinForms.dll",
+    )
+    zones = {dll.name: _download_zone(dll) for dll in assemblies}
+    for name, zone in zones.items():
+        stage(f"{name} ZoneId={zone}")
+    return zones
+
+
+def _native_failure_message(error: Exception, zones: dict[str, str]) -> str:
+    details = str(error)
+    for name, zone in zones.items():
+        if name not in details:
+            continue
+        if zone == "missing file":
+            reason = f"The package is missing {name}."
+        elif "0x80131515" in details:
+            reason = f".NET could not load {name} or a dependency (0x80131515)."
+        elif "Failed to resolve Python.Runtime.Loader.Initialize" in details:
+            reason = f"The native window could not initialize {name}."
+        else:
+            break
+        if zone == "3":
+            reason += " Windows marked this file as downloaded, which may restrict loading."
+        return (reason + "\n\nExtract the complete trusted Windows ZIP into a new local folder. "
+                "Keep CrysDiS.exe.config beside CrysDiS.exe.")
+    return "The native window could not start. The startup log contains the backend error."
+
+
 def native_window_worker(*args, **kwargs) -> None:
     """Picklable NiceGUI worker wrapper; no scientific application imports."""
     initialize()
     stage("Native worker entered; importing native backend")
+    zones = _windows_assembly_zones()
+    window = None
     try:
         from nicegui.native import native_mode
         import webview
         create_window = webview.create_window
 
         def instrumented_window(*window_args, **window_kwargs):
+            nonlocal window
             stage("Creating native window")
             window = create_window(*window_args, **window_kwargs)
             if window is not None:
@@ -230,9 +298,13 @@ def native_window_worker(*args, **kwargs) -> None:
             original(*args, **kwargs)
         finally:
             webview.create_window = create_window
-    except Exception:
+    except Exception as error:
         _logger.exception("Native-window worker failed")
-        show_failure("The native window could not start. The startup log contains the backend error.")
+        # NiceGUI starts its method thread before webview.start(). A backend
+        # import failure would leave it waiting forever for the close event.
+        if window is not None and not window.events.closed.is_set():
+            window.events.closed.set()
+        show_failure(_native_failure_message(error, zones))
         raise
 
 

@@ -1,0 +1,43 @@
+"""Windowed desktop and console batch entry points sharing one Windows runtime."""
+import sys
+import tomllib
+from pathlib import Path
+
+from PyInstaller.utils.hooks import (
+    collect_all, collect_data_files, collect_delvewheel_libs_directory, copy_metadata,
+)
+
+# package_windows.ps1 runs this generated spec with the checkout as its cwd.
+root = Path.cwd()
+metadata = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+modules = metadata["tool"]["setuptools"]["py-modules"]
+entry = str(root / "CrysDiS.py")
+icon = str(root / "assets/CrysDiS.ico")
+datas = [(str(root / "assets"), "assets"), (str(root / "packaging/custom_crystals_local.json"), ".")]
+binaries = []
+hiddenimports = [name for name in modules if name != "CrysDiS"]
+hiddenimports.extend(["webview", "scipy._external.array_api_compat.numpy.fft",
+                      "tkinter", "tkinter.filedialog", "tkinter.messagebox", "_tkinter"])
+for name in ("nicegui", "abtem"):
+    package_data, package_binaries, package_imports = collect_all(name)
+    datas.extend(package_data)
+    binaries.extend(package_binaries)
+    hiddenimports.extend(package_imports)
+for name in ("ase", "dask", "pymatgen", "periodictable", "spglib"):
+    datas.extend(collect_data_files(name))
+for name in ("abtem", "ase", "numpy", "scipy"):
+    datas.extend(copy_metadata(name))
+for name in ("pyfftw", "spglib"):
+    datas, binaries = collect_delvewheel_libs_directory(name, datas=datas, binaries=binaries)
+
+paths = [str(root)]
+conda_bin = Path(sys.prefix) / "Library/bin"
+if conda_bin.is_dir():
+    paths.append(str(conda_bin))
+    binaries.extend((str(dll), ".") for dll in conda_bin.glob("*.dll"))
+
+analysis = Analysis([entry], pathex=paths, binaries=binaries, datas=datas, hiddenimports=hiddenimports)
+pyz = PYZ(analysis.pure)
+gui = EXE(pyz, analysis.scripts, [], exclude_binaries=True, name="CrysDiS", icon=icon, console=False, upx=False)
+batch = EXE(pyz, analysis.scripts, [], exclude_binaries=True, name="CrysDiS_batch", icon=icon, console=True, upx=False)
+COLLECT(gui, batch, analysis.binaries, analysis.datas, name="CrysDiS", upx=False)

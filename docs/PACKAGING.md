@@ -93,7 +93,11 @@ macOS:   ~/Library/Application Support/CrysDiS/custom_crystals.json
 
 For a new laptop or a handoff to another Codex session, use the [Windows packaging handoff](WINDOWS_PACKAGING_HANDOFF.md). It includes the interpreter setup, proven build configuration, release checks, caveats, version reference, and a ready-to-use Codex prompt.
 
-**Before the next Windows release:** read the handoff's [native-startup regression section](WINDOWS_PACKAGING_HANDOFF.md#native-startup-regression-required-before-the-next-build). A recipient could run v0.1.4 but not show v0.2.1's native window, even though its localhost interface worked. Early multiprocessing dispatch, per-process diagnostics and shown/loaded timeout recovery are now implemented in `CrysDiS.py` and `CrysDiS_startup.py`. Preserve and test them; they are not an affected-machine-verified fix. The old ZIPs are diagnostic references, not reusable abTEM runtime bundles.
+Keep `CrysDiS.exe.config` beside `CrysDiS.exe` in every ZIP. The GUI uses this
+application-specific .NET Framework configuration to load Python.NET and WebView2
+when Windows preserves internet download marks on extracted DLLs. See the
+[native-startup regression section](WINDOWS_PACKAGING_HANDOFF.md#native-startup-regression-required-before-the-next-build)
+for the trust scope and acceptance checks.
 
 Use Windows x64 Python 3.12. The main build entry is `package_windows.ps1`.
 It builds the windowed `CrysDiS.exe` and the console-based `CrysDiS_batch.exe`
@@ -167,6 +171,7 @@ Replace `C:\QA\CrysDiS` with the actual extracted app folder.
 
 ```powershell
 python packaging/windows_archive.py
+python tests/smoke_windows_download.py 'dist\CrysDiS-Windows-v0.3.0.zip'
 .\package_windows.ps1 -VerifyOnly -Bundle 'C:\QA\CrysDiS'
 python tests/smoke_windows_batch.py 'C:\QA\CrysDiS\CrysDiS_batch.exe'
 ```

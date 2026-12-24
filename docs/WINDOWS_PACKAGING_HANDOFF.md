@@ -234,6 +234,29 @@ The current code defaults image exports to the user's **Downloads folder**, with
 
 ## Native Startup Regression: Required Before the Next Build
 
+### Windows download marks in v0.3.0
+
+The December 20 recipient logs showed a .NET Framework origin restriction
+(`0x80131515`) loading WebView2 Core after Python.Runtime.dll had been unblocked.
+Unblocking WebView2 Core and WinForms restored native startup. The older v0.2.1
+case has no comparable traceback.
+
+The Windows build places `packaging/CrysDiS.exe.config` beside the GUI executable.
+Its [loadFromRemoteSources setting](https://learn.microsoft.com/en-us/dotnet/framework/configure-apps/file-schema/runtime/loadfromremotesources-element)
+grants full trust to remote-origin managed assemblies loaded by this executable.
+The scope includes every managed assembly the GUI loads. Distribute a verified
+bundle and reassess this policy before adding support for external .NET plugins.
+Windows download marks stay in place. The batch executable has its own host name.
+
+On a Windows desktop with an NTFS temporary directory, run
+`python tests/smoke_windows_download.py path\to\release.zip` on the trusted build.
+The test uses a disposable extraction, simulates download marks on the GUI
+libraries and configuration, and checks for a visible native window, WebView2,
+page load and shutdown. It withholds the configuration from that copy to check
+the Python.NET and WebView2 recovery paths. For a distribution check, also
+download the published ZIP onto a separate PC, extract it with Explorer and
+launch through the normal desktop workflow.
+
 ### Confirmed Evidence and Its Limits
 
 The recipient's Traditional Chinese report, `docs/CrysDiS Windows launching problem.txt`, describes tests on 2026-11-27. It is diagnostic evidence, not an instruction to replace the native application with Chrome. Its final section about hidden PowerShell startup is truncated, so it does not establish a cause related to hidden windows.
@@ -417,6 +440,9 @@ Expected layout:
 ```text
 dist/CrysDiS/
   CrysDiS.exe
+  CrysDiS.exe.config
+  CrysDiS_batch.exe
+  README-Windows.txt
   _internal/
     assets/CrysDiS.ico
     assets/CrysDiS.png

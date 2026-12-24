@@ -20,7 +20,8 @@ try {
         Copy-Item -LiteralPath 'packaging\windows.spec.in' -Destination $Spec
         & $Python -m PyInstaller --clean --noconfirm --distpath dist --workpath build $Spec
         if ($LASTEXITCODE -ne 0) { throw 'PyInstaller build failed.' }
-        Copy-Item -LiteralPath 'packaging\README-Windows.txt' -Destination $Bundle
+        # The .NET Framework reads the host config beside the executable.
+        Copy-Item -LiteralPath 'packaging\README-Windows.txt', 'packaging\CrysDiS.exe.config' -Destination $Bundle
     }
     & $Python $Verifier bundle $Bundle
     if ($LASTEXITCODE -ne 0) { throw 'Frozen Windows bundle check failed.' }
