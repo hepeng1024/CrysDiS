@@ -38,6 +38,9 @@ CHECKPOINT_VERSION = 1
 def ensemble_key(spec):
     """Resource choices and assignment do not change the exported experiment."""
     values = asdict(spec)
+    if not spec.extended:  # Preserve the identity of pre-stack checkpoint ensembles.
+        for key in ("stack", "apertures", "padding", "wave_storage"):
+            values.pop(key)
     for name in ("configuration_indices", "workers", "memory_mb"):
         values.pop(name)
     return hashlib.sha256(json.dumps(values, sort_keys=True, allow_nan=False).encode()).hexdigest()
@@ -108,7 +111,7 @@ def load_checkpoint(path):
         spec = backend.SimulationSpec.from_dict(meta["spec"])
         info = json.loads(archive.read("experiment.json"))
         if (info.get("format") != backend.PROJECT_FORMAT or info.get("version") != 1
-                or info.get("spec") != asdict(spec) or meta.get("configuration_checkpoint") != checkpoint_record(spec)):
+                or info.get("spec") != meta["spec"] or meta.get("configuration_checkpoint") != checkpoint_record(spec)):
             raise ValueError(f"Checkpoint experiment/seed identity mismatch: {path}")
         with zipfile.ZipFile(folder / "arrays.npz") as inner:
             entries = inner.infolist()
@@ -138,10 +141,18 @@ def merge_checkpoints(paths, *, require_complete=True, report=lambda *args: None
     if not paths:
         raise ValueError("No .saed-config.zip checkpoints found.")
     ids, timings, counts, resources = [], [], [], []
+    waves, diagnostics = {}, {}
     base_spec = meta = averaged = None
     for ordinal, path in enumerate(paths):
         spec, current, arrays = load_checkpoint(path)
         index = spec.configuration_indices[0]
+        if spec.wave_storage != "off":
+            records = current.get("waves", [])
+            if len(records) != 1 or records[0]["index"] != index:
+                raise ValueError("Invalid checkpoint wave manifest.")
+            waves[index] = records[0]
+        if current.get("exit_intensity"):
+            diagnostics[index] = current["exit_intensity"][0]
         if index in ids:
             raise ValueError(f"Duplicate configuration ID {index + 1}; do not merge overlapping assignments.")
         if base_spec is None:
@@ -177,6 +188,7 @@ def merge_checkpoints(paths, *, require_complete=True, report=lambda *args: None
                 for key in ("potential_extent_nm", "potential_description"):
                     meta[key] = current[key]
         ids.append(index)
+        meta["warnings"] = list(dict.fromkeys(meta["warnings"] + current["warnings"]))
         timings.append(current["elapsed_seconds"])
         counts.append(current.get("configuration_atom_counts", []))
         resources.append(current.get("runtime_resources", {}))
@@ -189,6 +201,10 @@ def merge_checkpoints(paths, *, require_complete=True, report=lambda *args: None
     order = sorted(range(len(ids)), key=ids.__getitem__)
     base_spec.configuration_indices = sorted(ids)
     meta["spec"] = asdict(base_spec)
+    if waves:
+        meta["waves"] = [waves[i] for i in sorted(ids)]
+    if len(diagnostics) == len(ids):
+        meta["exit_intensity"] = [diagnostics[i] for i in sorted(ids)]
     meta.pop("configuration_checkpoint", None)
     meta.pop("checkpoint_versions", None)
     meta["configuration_ensemble"] = dict(master_seed=base_spec.seed, configuration_indices=sorted(ids),
@@ -203,6 +219,9 @@ def merge_checkpoints(paths, *, require_complete=True, report=lambda *args: None
     details += [geometry["preflight"] for geometry in meta.get("specimen_geometries", [])]
     for detail in details:
         detail["configurations"] = len(ids)
+        if detail.get("wave_bytes"):
+            detail["wave_bytes"] = int(math.prod(detail["grid"])) * len(ids) * (
+                8 if base_spec.precision == "float32" or base_spec.wave_storage == "complex64" else 16)
     meta["occupancy_summary"] = (f"Master seed {base_spec.seed}: averaged raw intensities from {len(ids)} of "
         f"{base_spec.configurations} independent thermal/chemical configurations per orientation.")
     if missing:
@@ -226,6 +245,9 @@ def calculate_configurations(spec, runtime, directory, resume, report):
             if (ensemble_key(saved) != ensemble_key(spec) or saved.configuration_indices != [index]
                     or meta.get("checkpoint_versions") != checkpoint_versions()):
                 raise ValueError(f"Incompatible checkpoint: {path}. Use a new output folder or matching software.")
+            if spec.wave_storage != "off":
+                from CrysDiS_observation import load_wave
+                load_wave(directory / f"config_{index+1:04d}.saed-wave.zip", meta["waves"][0], meta["preflight"]["grid"])
             del meta, arrays
             report(f"Configuration {index + 1}/{spec.configurations}: checkpoint verified; skipped", ordinal / len(ids))
         else:
@@ -234,8 +256,12 @@ def calculate_configurations(spec, runtime, directory, resume, report):
             def progress(stage, fraction=0.):
                 report(f"Configuration {index + 1}/{spec.configurations}: {stage}",
                        (ordinal + fraction) / len(ids))
+            wave = directory / f"config_{index+1:04d}.saed-wave.zip"
+            if resume and spec.wave_storage != "off" and wave.exists():
+                # Interrupted after a wave was committed, but before its checkpoint.
+                wave.rename(unused_path(directory, wave.name, ".orphan"))
             meta, arrays = backend.simulate(one, progress, resources=runtime, compact_preview=True,
-                                             include_potential=index == 0)
+                                             include_potential=index == 0, wave_folder=directory)
             save_checkpoint(path, one, meta, arrays)
             report(f"Saved configuration {index + 1}/{spec.configurations}: {path.name}; "
                    f"time taken {format_elapsed(meta['elapsed_seconds'])}", (ordinal + 1) / len(ids))
@@ -386,6 +412,10 @@ def job_key(name, spec, policy):
     implementation = sys.executable if getattr(sys, "frozen", False) else backend.__file__
     payload = dict(name=name, spec=asdict(spec), resources=policy,
                    backend_sha256=file_digest(implementation))
+    if spec.extended and not getattr(sys, "frozen", False):
+        import CrysDiS_stack
+        import CrysDiS_observation
+        payload["extensions"] = [file_digest(mod.__file__) for mod in (CrysDiS_stack, CrysDiS_observation)]
     return hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
@@ -429,6 +459,10 @@ def completed_jobs(manifest):
 
 def saved_result_matches(record, folder):
     path = folder / record.get("output", "")
+    for name, digest in record.get("wave_files", {}).items():
+        wave = (folder / name).resolve()
+        if not wave.is_relative_to(folder.resolve()) or not wave.is_file() or file_digest(wave) != digest:
+            return False
     return (path.parent.resolve() == folder.resolve() and path.is_file()
             and file_digest(path) == record.get("sha256"))
 
@@ -470,7 +504,8 @@ def worker_main(folder):
             meta, arrays = calculate_configurations(spec, resources, request["checkpoint_directory"],
                                                    request.get("resume", False), report)
         else:
-            meta, arrays = backend.simulate(spec, report, resources=resources, compact_preview=True)
+            meta, arrays = backend.simulate(spec, report, resources=resources, compact_preview=True,
+                wave_folder=Path(request["destination"]).with_suffix(".waves"))
         backend.validate_result(meta, arrays)
         meta["batch_job"] = request["batch_job"]
         report("Writing numerical results", 1.)
@@ -646,6 +681,10 @@ def run_queue(argv=None):
                 continue
             stem = f"{safe_name(name)}_{key[:10]}"
             destination = unused_path(folder, stem, ".saed.zip")
+            if spec.wave_storage != "off" and spec.configuration_indices is None:
+                while destination.with_suffix(".waves").exists():
+                    stem += "_new"
+                    destination = unused_path(folder, stem, ".saed.zip")
             log = unused_path(folder / "logs", destination.name.removesuffix(".saed.zip"), ".log")
             record.update(output=destination.name, log=str(log.relative_to(folder)))
             checkpoints = None
@@ -661,6 +700,11 @@ def run_queue(argv=None):
                       + f"\n  Checkpoints: {checkpoints}", flush=True)
             elapsed = run_job(path, name, spec, runtime, key, destination, log, args.timeout_hours,
                               checkpoint_directory=checkpoints, resume=args.resume)
+            if spec.wave_storage != "off":
+                wave_directory = checkpoints or destination.with_suffix(".waves")
+                record["wave_files"] = {str(p.relative_to(folder)): file_digest(p)
+                                        for p in wave_directory.glob("*.saed-wave.zip")}
+                print(f"  Exit waves: {wave_directory}", flush=True)
             record.update(state="complete", elapsed_seconds=round(elapsed, 3), sha256=file_digest(destination))
             previous[key] = record
             success += 1

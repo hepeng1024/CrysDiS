@@ -5961,6 +5961,9 @@ class ComboPanelController:
                     value=self.state.bind_motion,
                     on_change=self.on_bind_motion_changed,
                 ).props("dense color=secondary").classes("combo-bind-checkbox")
+                ui.button(icon="science", on_click=lambda: self.simulator.send_stack(
+                    self.state.source_panel_ids)).props("flat round dense aria-label='Send to dynamical simulation'").classes("combo-stack-button").tooltip(
+                        "Send to dynamical simulation (synced orientations, in panel order)")
                 ui.button(icon="photo_camera", on_click=self.open_download_dialog).props("flat round dense").classes(
                     "combo-download-button"
                 ).tooltip("Download combo diffraction")
@@ -8342,6 +8345,11 @@ class SimulatorApp:
         self.build_panels()
         ui.timer(0.5, self.prewarm_builtin_zone_axis_cache, once=True, immediate=False)
 
+    def send_stack(self, panel_ids) -> None:
+        from CrysDiS_multiphase_ui import stack_dialog
+        self.open_dynamical_saed()
+        stack_dialog(self.dynamical_workspace, list(panel_ids))
+
     def open_dynamical_saed(self) -> None:
         from CrysDiS_abtem import DynamicalWorkspace
 
@@ -9675,8 +9683,8 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
             .combo-toolbar {
                 width: 100%;
                 display: grid;
-                grid-template-columns: 34px minmax(116px, 1fr) auto auto minmax(104px, auto) 30px 30px 26px;
-                grid-template-areas: "combo-number combo-select combo-add combo-remove combo-bind combo-download combo-magnify combo-close";
+                grid-template-columns: 34px minmax(88px, 1fr) auto auto minmax(104px, auto) repeat(3, 30px) 26px;
+                grid-template-areas: "combo-number combo-select combo-add combo-remove combo-bind combo-stack combo-download combo-magnify combo-close";
                 gap: 4px;
                 align-items: center;
                 margin-bottom: 6px;
@@ -9714,6 +9722,9 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
             }
             .combo-bind-checkbox .q-checkbox__inner {
                 font-size: 24px;
+            }
+            .combo-stack-button {
+                grid-area: combo-stack;
             }
             .combo-download-button {
                 grid-area: combo-download;
@@ -10601,7 +10612,7 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
                     justify-self: start;
                 }
                 .combo-toolbar {
-                    grid-template-columns: 42px minmax(150px, 1fr) auto auto minmax(112px, auto) 30px 30px 28px;
+                    grid-template-columns: 42px minmax(110px, 1fr) auto auto minmax(112px, auto) repeat(3, 30px) 28px;
                 }
             }
             @container comparison-panel (max-width: 500px) {
@@ -10631,7 +10642,7 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
                     grid-template-areas:
                         "combo-number combo-select combo-download combo-magnify combo-close"
                         "combo-number combo-add combo-add combo-remove combo-remove"
-                        "combo-number combo-bind combo-bind combo-bind .";
+                        "combo-number combo-bind combo-bind combo-bind combo-stack";
                 }
                 .combo-action-button {
                     width: 100%;
@@ -10723,7 +10734,7 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
                     justify-self: start;
                 }
                 .combo-toolbar {
-                    grid-template-columns: 42px minmax(150px, 1fr) auto auto minmax(112px, auto) 30px 30px 28px;
+                    grid-template-columns: 42px minmax(110px, 1fr) auto auto minmax(112px, auto) repeat(3, 30px) 28px;
                 }
                 .combo-toolbar .q-space {
                     display: none;
@@ -10782,7 +10793,7 @@ Enable `Bind crystal motion` inside a combo panel after manually setting an orie
                     grid-template-areas:
                         "combo-number combo-select combo-download combo-magnify combo-close"
                         "combo-number combo-add combo-add combo-remove combo-remove"
-                        "combo-number combo-bind combo-bind combo-bind .";
+                        "combo-number combo-bind combo-bind combo-bind combo-stack";
                 }
                 .combo-action-button {
                     width: 100%;

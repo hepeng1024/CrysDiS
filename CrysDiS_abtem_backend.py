@@ -110,6 +110,14 @@ class SimulationSpec:
     precision: str = "float64"
     max_beams: int = 1200
     memory_mb: int = 4096
+    stack: dict | None = None
+    apertures: list[dict] = field(default_factory=list)
+    padding: str = "native"
+    wave_storage: str = "off"
+
+    @property
+    def extended(self):
+        return bool(self.stack or self.apertures or self.padding != "native" or self.wave_storage != "off")
 
     @classmethod
     def from_dict(cls, values: dict) -> "SimulationSpec":
@@ -189,6 +197,13 @@ class SimulationSpec:
             if a.shape not in ((), (3,)) or not np.isfinite(a).all() or np.any(a < 0) or np.any(a > MAX_SIGMA_ANGSTROM):
                 raise ValueError(f"Invalid displacement for {symbol}: use 0 to {MAX_SIGMA_ANGSTROM} \u00c5, or an x/y/z triplet.")
         validate_source(self.source)
+        if self.stack is not None:
+            from CrysDiS_stack import validate_stack
+            validate_stack(self)
+        if self.extended and (self.method != "multislice" or self.experiment != "single"):
+            raise ValueError("Stacks, exit waves and apertures require Multislice / Single pattern.")
+        from CrysDiS_observation import validate_settings
+        validate_settings(self)
         if self.configuration_indices is not None:
             ids = self.configuration_indices
             if (self.method != "multislice" or self.auto_square_pixels
@@ -197,8 +212,8 @@ class SimulationSpec:
                     or ids != sorted(set(ids))):
                 raise ValueError("Configuration IDs must be unique, sorted, zero-based IDs below Configurations, "
                                  "for a multislice job with fixed repeats.")
-            if not self.thermal and all(len(group) == 1 and abs(group[0][1] - 1.) <= 1e-6
-                                        for group in chemical_groups(self).values()):
+            if not self.thermal and not any(abs(site.get("occupancy", 1.) - 1.) > 1e-6
+                                            for site in preview_source(asdict(self))["sites"]):
                 raise ValueError("Configuration checkpoints require thermal displacements or mixed/partial occupancies. "
                                  "An ordered static specimen only needs one calculation.")
 
@@ -267,12 +282,20 @@ def chemical_groups(spec):
     return groups
 
 
+def preview_source(values):
+    if not values.get("stack"):
+        return values["source"]
+    grains = values["stack"]["grains"]
+    return dict(sites=[dict(s, grain=i) for i, g in enumerate(grains) for s in g["source"]["sites"]])
+
+
 def site_component_indices(source):
     """Source species belonging to each geometric site, including periodic aliases."""
     groups = {}
-    for index, site in enumerate(source["sites"]):
-        groups.setdefault(site_key(site["fractional"]), []).append(index)
-    return [groups[site_key(site["fractional"])] for site in source["sites"]]
+    keys = [(site.get("grain"), site_key(site["fractional"])) for site in source["sites"]]
+    for index, key in enumerate(keys):
+        groups.setdefault(key, []).append(index)
+    return [groups[key] for key in keys]
 
 
 def beam_sampling_info(voltage_kv, sampling_angstrom=None):
@@ -464,11 +487,9 @@ def square_pixel_repeats(spec, lengths, atoms_per_repeat, nz, resources=None):
     return repeats, search
 
 
-def plan_multislice(spec: SimulationSpec, atoms, *, include_geometry=False, resources=None, orientation_index=0):
-    """Resolve tiling and check resources without allocating the repeated slab."""
+def orthogonal_repeat(spec, atoms):
     import abtem
     from ase import Atoms
-    resources = compute_resources(spec, resources)
     groups = chemical_groups(spec)
     disordered = any(len(group) != 1 or abs(group[0][1] - 1.) > 1e-6 for group in groups.values())
     positions, populations = list(groups), list(groups.values())
@@ -502,6 +523,17 @@ def plan_multislice(spec: SimulationSpec, atoms, *, include_geometry=False, reso
         raise ValueError(f"Multislice preparation stopped: {reason}, or increase Cell search limit, "
                          "choose a commensurate orientation, or select Bloch waves. "
                          "No simulation was run for this specimen orientation.")
+    return orthogonal, affine, populations, disordered
+
+
+def plan_multislice(spec: SimulationSpec, atoms, *, include_geometry=False, resources=None, orientation_index=0):
+    """Resolve tiling and check resources without allocating the repeated slab."""
+    resources = compute_resources(spec, resources)
+    if spec.stack:
+        from CrysDiS_stack import plan_stack
+        return plan_stack(spec, resources, include_geometry)
+    orthogonal, affine, populations, disordered = orthogonal_repeat(spec, atoms)
+    change = float(np.max(np.abs(affine - np.eye(3))) * 100)
     target = (spec.series_stop if spec.experiment == "thickness" else spec.thickness_nm) * 10
     nz = max(1, math.ceil(target / orthogonal.cell[2, 2]))
     repeats = (spec.repeat_x, spec.repeat_y)
@@ -539,6 +571,9 @@ def plan_multislice(spec: SimulationSpec, atoms, *, include_geometry=False, reso
         "configurations": (len(spec.configuration_indices) if spec.configuration_indices is not None
                            else spec.configurations) if spec.thermal or disordered else 1}
     details.update(repeat_xy=list(repeats), detector_grid_estimate=detector_grid.tolist())
+    if spec.extended:
+        from CrysDiS_observation import preflight
+        preflight(spec, details, resources)
     if search is not None:
         details["square_pixel_search"] = search
     if include_geometry:
@@ -555,7 +590,7 @@ def prepare_multislice(spec: SimulationSpec, atoms, *, include_geometry=False, r
             raise ValueError(f"{exc} Saved repeats were not changed; no new search was performed.") from exc
         raise
     target = (spec.series_stop if spec.experiment == "thickness" else spec.thickness_nm) * 10
-    nz = max(1, math.ceil(target / orthogonal.cell[2, 2]))
+    nz = 1 if spec.stack else max(1, math.ceil(target / orthogonal.cell[2, 2]))
     slab = orthogonal * (*details["repeat_xy"], nz)
     slab = slab[slab.positions[:, 2] < target - 1e-7]
     slab.cell[2, 2] = target
@@ -684,7 +719,7 @@ def specimen_frame_meta(meta, index):
         slab = repeat * repeats
         slab = slab[slab.positions[:, 2] < thickness - 1e-7]
         slab.cell[2, 2] = thickness
-        preview = preview_atoms(slab, meta["spec"]["source"])
+        preview = preview_atoms(slab, preview_source(meta["spec"]))
         details["slab_cell_nm"] = preview["cell_nm"]
         full_thickness = geometry["preflight"]["slab_cell_nm"][2][2]
         details["slices"] = round(frame["thickness_nm"] / full_thickness * geometry["preflight"]["slices"])
@@ -699,7 +734,7 @@ def specimen_frame_meta(meta, index):
 
 def simulate(spec: SimulationSpec, report: Callable = lambda *a, **k: None, prepare_only=False,
              *, resources: RuntimeResources | None = None, compact_preview=False,
-             include_potential=True) -> tuple[dict, dict]:
+             include_potential=True, wave_folder=None) -> tuple[dict, dict]:
     """Calculate results, optionally retaining only repeat geometry for multislice previews.
 
     Prepare-only and ordinary beam-tilt precession retain their original previews.
@@ -709,6 +744,8 @@ def simulate(spec: SimulationSpec, report: Callable = lambda *a, **k: None, prep
     from threadpoolctl import threadpool_limits
     spec.validate()
     runtime = compute_resources(spec, resources)
+    if spec.wave_storage != "off" and not prepare_only and wave_folder is None:
+        raise ValueError("Saving complex exit waves requires a wave output folder.")
     # Bloch's dense eigensolve benefits from BLAS threads; avoid nested Dask/BLAS pools.
     blas_threads = runtime.workers if resources is not None and spec.method == "bloch" else 1
     dask_workers = 1 if blas_threads > 1 else runtime.workers
@@ -716,14 +753,15 @@ def simulate(spec: SimulationSpec, report: Callable = lambda *a, **k: None, prep
                            "diagnostics.progress_bar": False, "diagnostics.task_progress": False}), \
          dask.config.set(scheduler="threads", num_workers=dask_workers), threadpool_limits(limits=blas_threads):
         meta, arrays = _simulate(spec, report, prepare_only, runtime, compact_preview=compact_preview,
-                                 include_potential=include_potential)
+                                 include_potential=include_potential, wave_folder=wave_folder)
     if resources is not None:
         meta["runtime_resources"] = dict(asdict(runtime), dask_workers=dask_workers, blas_threads=blas_threads)
     return meta, arrays
 
 
-def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=False, include_potential=True):
+def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=False, include_potential=True, wave_folder=None):
     import abtem
+    import CrysDiS_observation as observation
     from abtem.bloch import BlochWaves, StructureFactor
     from scipy.spatial.transform import Rotation
     import importlib.metadata
@@ -734,7 +772,7 @@ def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=Fal
     meta = {"spec": asdict(spec), "versions": {p: importlib.metadata.version(p) for p in ("abtem", "ase", "numpy")},
             "warnings": [], "frames": [], "method": spec.method, "preview": preview_atoms(atoms, spec.source, merge_sites=True)}
     arrays: dict[str, np.ndarray] = {}
-    compact_preview = bool(compact_preview and not prepare_only and spec.method == "multislice"
+    compact_preview = bool((compact_preview or spec.extended) and not prepare_only and spec.method == "multislice"
                            and (spec.experiment != "precession" or spec.configuration_indices is not None))
     if compact_preview:
         meta["compact_preview"] = True
@@ -810,6 +848,24 @@ def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=Fal
                 resources=resources, orientation_index=angle_index)
             repeat_preview = details.pop("repeat_preview", None)
             meta["preflight"] = details
+            if spec.extended:
+                details["references"] = details.get("stack_plan", {}).get("references", [reference_cell.tolist()])
+                report(f"Final FFT {details['fft_grid']}; exit waves {details['wave_bytes']/1e6:.2f} MB", 0.)
+                if spec.stack:
+                    meta["warnings"].append("Vertical stack: boundary convergence not tested. Indices denote candidate grain reflections, not separate phase intensities.")
+                    for i, gap in enumerate(details["interface_distances"]):
+                        if gap is not None and gap < 1.5:
+                            meta["warnings"].append(
+                                f"Interface {i+1}: the closest sites in layers {i+1} and {i+2} are only {gap:.4g} \u00c5 apart. "
+                                "Both sites were kept. Check grain shifts and layer thicknesses.")
+                if spec.apertures:
+                    meta["warnings"].append("The aperture selects the wave after it leaves the specimen. "
+                                            "It broadens spots and cannot remove scattering that already entered the selected area.")
+                if spec.wave_storage != "off" and not prepare_only:
+                    import shutil
+                    Path(wave_folder).mkdir(parents=True, exist_ok=True)
+                    if shutil.disk_usage(wave_folder).free < details["wave_bytes"]:
+                        raise ValueError("Insufficient free disk space for the requested exit waves.")
             if spec.auto_square_pixels:
                 search = details["square_pixel_search"]
                 rx, ry = details["repeat_xy"]
@@ -830,7 +886,7 @@ def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=Fal
                     meta.setdefault("search_diagnostics", []).append(diagnosis)
                     report(diagnosis, angle_index / len(angles))
             if angle_index == 0:
-                meta["preview"] = repeat_preview if compact_preview else preview_atoms(slab, spec.source)
+                meta["preview"] = repeat_preview if compact_preview else preview_atoms(slab, preview_source(meta["spec"]))
                 meta["preview_repeat"] = repeat_preview
                 meta["preview_angle_deg"] = float(angle)
                 meta["preview_preflight"] = details
@@ -854,10 +910,11 @@ def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=Fal
                 meta["specimen_geometries"].append(dict(preview=repeat_preview, preflight=details,
                                                         repeat_xy=details["repeat_xy"]))
             nslices = details["slices"]
+            slices = tuple(details["stack_plan"]["slices"]) if spec.stack else spec.slice_angstrom
             selected = tuple(sorted({int(round(t / (slab.cell[2, 2] / nslices))) - 1 for t in thicknesses}))
             # Exit indices -1 and n-1 mean the entrance and the exit of slice n.
             stored_frames = len(selected) * (len(angles) if spec.experiment == "rotation" else 1)
-            output_bytes = int(np.prod(details["detector_grid_estimate"])) * 8 * stored_frames
+            output_bytes = math.prod(details["detector_grid_estimate"]) * 8 * stored_frames
             working_bytes, _ = multislice_memory_bytes(spec, details["grid"], details["detector_grid_estimate"], resources)
             if working_bytes + 2 * output_bytes > resources.memory_bytes:
                 raise ValueError(f"Estimated multislice workspace plus detector output "
@@ -877,49 +934,70 @@ def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=Fal
                 atom_counts.append(len(config))
                 ensemble = (abtem.FrozenPhonons(config, num_configs=1, sigmas=sigmas_for(spec, config), seed=thermal_seed)
                             if spec.thermal else config)
-                potential = abtem.Potential(ensemble, sampling=spec.sampling_angstrom, slice_thickness=spec.slice_angstrom,
+                potential = abtem.Potential(ensemble, sampling=spec.sampling_angstrom, slice_thickness=slices,
                                             parametrization=spec.parametrization, projection=spec.projection, exit_planes=selected)
                 wave = abtem.PlaneWave(energy=spec.voltage_kv * 1000)
                 if spec.experiment == "precession":
                     wave.tilt = (spec.precession_mrad * np.cos(np.deg2rad(angle)), spec.precession_mrad * np.sin(np.deg2rad(angle)))
-                measurement = wave.multislice(potential).diffraction_patterns(max_angle=spec.max_angle_mrad).reduce_ensemble().compute()
+                exit_wave = wave.multislice(potential)
+                if spec.experiment == "single":
+                    exit_wave = exit_wave.compute()
+                    psi = exit_wave.array.reshape(exit_wave.array.shape[-2:])
+                    ratio = float(np.mean(np.abs(psi)**2, dtype=np.float64))
+                    meta.setdefault("exit_intensity", []).append(ratio)
+                    report(f"Configuration {ci+1}: full exit / incident intensity = {ratio:.7g}", ordinal/nconfigs)
+                    if ratio < .95 or ratio > 1.0001:
+                        meta["warnings"].append("Check full-wave intensity balance and sampling convergence.")
+                    if spec.extended:
+                        observation.observe(spec, details, psi, arrays, nconfigs)
+                        if spec.wave_storage != "off":
+                            info = observation.save_wave(wave_folder, psi, spec, details, ci)
+                            meta.setdefault("waves", []).append(info)
+                        del psi, exit_wave
+                        continue
+                    del psi
+                measurement = exit_wave.diffraction_patterns(max_angle=spec.max_angle_mrad).reduce_ensemble().compute()
+                del exit_wave
                 if total is None:
                     total = measurement.copy()
                     total.array[:] = measurement.array / nconfigs
                 else:
                     total.array[:] += measurement.array / nconfigs
             meta.setdefault("configuration_atom_counts", []).append(atom_counts)
-            xy = total.coordinates
-            patterns = total.array.reshape((-1, len(xy[0]), len(xy[1])))
-            actual_t = list(potential.exit_thicknesses)
-            if len(actual_t) != len(patterns):
-                raise ValueError("Unexpected abTEM thickness-axis shape.")
-            indexed = total.index_diffraction_spots(reference_cell, centering="P", energy=spec.voltage_kv * 1000).compute()
-            intensities = indexed.array.reshape((len(patterns), -1))
-            coords = np.asarray(indexed.positions).reshape((-1, len(indexed.miller_indices), 3))
-            for ti, thickness in enumerate(actual_t):
-                frame = len(meta["frames"])
-                if inspect_series:
-                    meta["specimen_frames"].append(dict(geometry=geometry_index, thickness_nm=float(thickness / 10),
-                        angle_deg=float(angle), result_frame=0 if spec.experiment == "precession" else frame))
-                if spec.experiment == "precession":
-                    contribution = np.asarray(patterns[ti], dtype=float) / len(angles)
-                    if "pixels_0" in arrays:
-                        arrays["pixels_0"] += contribution
+            if spec.extended:
+                observation.index_patterns(spec, meta, arrays)
+            else:
+                xy = total.coordinates
+                patterns = total.array.reshape((-1, len(xy[0]), len(xy[1])))
+                actual_t = list(potential.exit_thicknesses)
+                if len(actual_t) != len(patterns):
+                    raise ValueError("Unexpected abTEM thickness-axis shape.")
+                indexed = total.index_diffraction_spots(reference_cell, centering="P", energy=spec.voltage_kv * 1000).compute()
+                intensities = indexed.array.reshape((len(patterns), -1))
+                coords = np.asarray(indexed.positions).reshape((-1, len(indexed.miller_indices), 3))
+                for ti, thickness in enumerate(actual_t):
+                    frame = len(meta["frames"])
+                    if inspect_series:
+                        meta["specimen_frames"].append(dict(geometry=geometry_index, thickness_nm=float(thickness / 10),
+                            angle_deg=float(angle), result_frame=0 if spec.experiment == "precession" else frame))
+                    if spec.experiment == "precession":
+                        contribution = np.asarray(patterns[ti], dtype=float) / len(angles)
+                        if "pixels_0" in arrays:
+                            arrays["pixels_0"] += contribution
+                        else:
+                            arrays["pixels_0"] = contribution
+                            arrays["qx_0"], arrays["qy_0"] = np.asarray(xy[0]) * 10, np.asarray(xy[1]) * 10
                     else:
-                        arrays["pixels_0"] = contribution
-                        arrays["qx_0"], arrays["qy_0"] = np.asarray(xy[0]) * 10, np.asarray(xy[1]) * 10
-                else:
-                    arrays[f"pixels_{frame}"] = np.asarray(patterns[ti])
-                    arrays[f"qx_{frame}"] = np.asarray(xy[0]) * 10
-                    arrays[f"qy_{frame}"] = np.asarray(xy[1]) * 10
-                records.append((indexed.miller_indices, intensities[ti], coords[min(ti, len(coords)-1)]))
-                meta["frames"].append({"thickness_nm": float(thickness / 10), "angle_deg": float(angle)})
+                        arrays[f"pixels_{frame}"] = np.asarray(patterns[ti])
+                        arrays[f"qx_{frame}"] = np.asarray(xy[0]) * 10
+                        arrays[f"qy_{frame}"] = np.asarray(xy[1]) * 10
+                    records.append((indexed.miller_indices, intensities[ti], coords[min(ti, len(coords)-1)]))
+                    meta["frames"].append({"thickness_nm": float(thickness / 10), "angle_deg": float(angle)})
             if angle_index == 0 and include_potential:
                 # Stream the static projection instead of materializing a full 3D potential.
                 preview_config = sampled_atoms(slab, populations, np.random.default_rng(configuration_seeds(spec.seed, 0)[0])) if details["disordered"] else slab
                 pp = abtem.Potential(preview_config, sampling=max(spec.sampling_angstrom, .15),
-                                     slice_thickness=spec.slice_angstrom, parametrization=spec.parametrization, projection=spec.projection)
+                                     slice_thickness=slices, parametrization=spec.parametrization, projection=spec.projection)
                 projected = np.zeros(pp.gpts, dtype=float)
                 for potential_slice in pp.generate_slices():
                     projected += np.asarray(potential_slice.array).sum(axis=-3)
@@ -968,6 +1046,15 @@ def project_bytes(spec: SimulationSpec, result: tuple[dict, dict] | None = None)
 def frozen_job_spec(spec: SimulationSpec, prepared=()) -> SimulationSpec:
     """Freeze current auto-search choices locally, reusing only matching preparation results."""
     spec = SimulationSpec.from_dict(asdict(spec))
+    if spec.stack:
+        if not spec.stack.get("plan"):
+            _, _, _, details = plan_multislice(spec, None)
+            spec.stack["plan"] = details["stack_plan"]
+            spec.repeat_x, spec.repeat_y = details["repeat_xy"]
+            spec.repeat_plan = [details["repeat_xy"]]
+            spec.auto_square_pixels = False
+            spec.validate()
+        return spec
     if spec.method != "multislice" or not spec.auto_square_pixels:
         return spec
     angles = (np.linspace(spec.series_start, spec.series_stop, spec.series_count)
@@ -1018,22 +1105,29 @@ def frozen_job_spec(spec: SimulationSpec, prepared=()) -> SimulationSpec:
 def job_bytes(spec: SimulationSpec, name: str = "", *, prepared=()) -> bytes:
     spec = frozen_job_spec(spec, prepared)
     # Older runners must reject locked plans rather than re-run an automatic search.
-    version = 3 if spec.configuration_indices is not None else 2 if spec.repeat_plan is not None else 1
+    version = 4 if spec.extended else 3 if spec.configuration_indices is not None else 2 if spec.repeat_plan is not None else 1
+    data = asdict(spec)
+    if not spec.extended:
+        for key in ("stack", "apertures", "padding", "wave_storage"):
+            data.pop(key)
     return (json.dumps(dict(format=JOB_FORMAT, version=version, name=name or spec.source.get("name", "saed"),
-                            spec=asdict(spec)), indent=2, allow_nan=False) + "\n").encode("utf-8")
+                            spec=data), indent=2, allow_nan=False) + "\n").encode("utf-8")
 
 
 def read_job(data: bytes) -> tuple[str, SimulationSpec]:
     if len(data) > MAX_PROJECT_BYTES:
         raise ValueError("Job file exceeds the import limit.")
     info = json.loads(data)
-    if (not isinstance(info, dict) or info.get("format") != JOB_FORMAT or info.get("version") not in (1, 2, 3)
+    if (not isinstance(info, dict) or info.get("format") != JOB_FORMAT or info.get("version") not in (1, 2, 3, 4)
             or not isinstance(info.get("spec"), dict)):
         raise ValueError("Unsupported SAED job format/version. Export this job from CrysDiS again.")
     name = info.get("name", "saed")
     if not isinstance(name, str) or not name.strip() or len(name) > 500:
         raise ValueError("Job name must contain 1 to 500 characters.")
-    return name, SimulationSpec.from_dict(info["spec"])
+    spec = SimulationSpec.from_dict(info["spec"])
+    if spec.extended and (info["version"] != 4 or spec.auto_square_pixels or (spec.stack and not spec.stack.get("plan"))):
+        raise ValueError("Extended jobs must include fixed geometry. Export this job again.")
+    return name, spec
 
 
 def configuration_job_groups(spec: SimulationSpec, groups=1, *, group_sizes=None, prepared=()) -> list[SimulationSpec]:
@@ -1108,7 +1202,7 @@ def read_project(data: bytes, *, max_bytes=MAX_PROJECT_BYTES) -> tuple[Simulatio
 
 
 def validate_result(meta, arrays):
-    SimulationSpec.from_dict(meta["spec"])
+    spec = SimulationSpec.from_dict(meta["spec"])
     n = len(meta.get("frames", []))
     if not 1 <= n <= MAX_FRAMES:
         raise ValueError("Invalid result frame count.")
@@ -1117,12 +1211,39 @@ def validate_result(meta, arrays):
         raise ValueError("Invalid reflection indices.")
     if arrays.get("intensities", np.empty(0)).shape != (n, len(hkl)) or arrays.get("positions", np.empty(0)).shape != (n, len(hkl), 3):
         raise ValueError("Invalid diffraction result dimensions.")
+    if spec.stack or "grain_ids" in arrays:
+        ids = arrays.get("grain_ids", np.empty(0))
+        if (not spec.stack or ids.shape != (len(hkl),) or ids.dtype.kind not in "iu" or ids.min() < 0
+                or ids.max() >= len(spec.stack["grains"])):
+            raise ValueError("Invalid reflection grain indices.")
+    if spec.extended:
+        if n != max(1, len(spec.apertures)) or any(f"pixels_{i}" not in arrays for i in range(n)):
+            raise ValueError("Missing selected-area detector data.")
+        details = meta["preflight"]
+        grid = details["grid"]
+        references = np.asarray(details["references"], float)
+        grains = len(spec.stack["grains"]) if spec.stack else 1
+        if (len(grid) != 2 or any(type(v) is not int or not 1 <= v <= MAX_MULTISLICE_GRID for v in grid)
+                or references.shape != (grains, 3, 3) or not np.isfinite(references).all()
+                or np.any(np.linalg.det(references) <= 0)):
+            raise ValueError("Invalid observation grid or reference cell.")
+        if spec.wave_storage != "off":
+            from CrysDiS_observation import signature
+            waves = meta.get("waves", [])
+            if type(details["configurations"]) is not int or not 1 <= details["configurations"] <= MAX_CONFIGURATIONS:
+                raise ValueError("Invalid exit-wave configuration count.")
+            expected_ids = spec.configuration_indices or list(range(details["configurations"]))
+            identity = signature(spec, details)
+            if (not 1 <= len(waves) <= MAX_CONFIGURATIONS or [w["index"] for w in waves] != expected_ids
+                    or any(w["experiment"] != identity for w in waves)):
+                raise ValueError("Exit-wave manifest does not match the saved experiment.")
     for a in arrays.values():
         if a.dtype.kind not in "fiu" or not np.isfinite(a).all():
             raise ValueError("Numerical results must contain finite numeric arrays.")
-    validate_preview(meta.get("preview", {}), meta["spec"]["source"])
+    source = preview_source(meta["spec"])
+    validate_preview(meta.get("preview", {}), source)
     if "preview_repeat" in meta:
-        validate_preview(meta["preview_repeat"], meta["spec"]["source"])
+        validate_preview(meta["preview_repeat"], source)
     geometries, frames = meta.get("specimen_geometries"), meta.get("specimen_frames")
     if geometries is not None or frames is not None:
         precession = meta["spec"]["experiment"] == "precession"
@@ -1130,7 +1251,7 @@ def validate_result(meta, arrays):
         if not isinstance(geometries, list) or not 1 <= len(geometries) <= expected or not isinstance(frames, list) or len(frames) != expected:
             raise ValueError("Invalid specimen series dimensions.")
         for geometry in geometries:
-            validate_preview(geometry["preview"], meta["spec"]["source"])
+            validate_preview(geometry["preview"], source)
             cell = np.asarray(geometry["preview"]["cell_nm"])
             if np.linalg.det(cell) <= 0:
                 raise ValueError("Invalid specimen series cell.")
@@ -1201,10 +1322,12 @@ def validate_preview(preview, source):
 def reflection_csv(meta, arrays) -> bytes:
     out = io.StringIO()
     writer = csv.writer(out)
-    writer.writerow(["frame", "thickness_nm", "angle_deg", "h", "k", "l", "qx_nm^-1", "qy_nm^-1", "qz_nm^-1", "intensity"])
+    extra = (["grain"] if "grain_ids" in arrays else []) + (["area"] if meta.get("spec", {}).get("apertures") else [])
+    writer.writerow(["frame", "thickness_nm", "angle_deg", "h", "k", "l", "qx_nm^-1", "qy_nm^-1", "qz_nm^-1", "intensity", *extra])
     for i, frame in enumerate(meta["frames"]):
-        for hkl, position, intensity in zip(arrays["hkl"], arrays["positions"][i], arrays["intensities"][i]):
-            writer.writerow([i+1, frame["thickness_nm"], frame["angle_deg"], *hkl, *position, f"{intensity:.12g}"])
+        for j, (hkl, position, intensity) in enumerate(zip(arrays["hkl"], arrays["positions"][i], arrays["intensities"][i])):
+            columns = ([int(arrays["grain_ids"][j])+1] if "grain" in extra else []) + ([i+1] if "area" in extra else [])
+            writer.writerow([i+1, frame["thickness_nm"], frame["angle_deg"], *hkl, *position, f"{intensity:.12g}", *columns])
     return out.getvalue().encode()
 
 
@@ -1241,13 +1364,13 @@ def worker_main(folder: str | Path) -> None:
     folder = Path(folder)
     def report(stage, progress=0.):
         write_json(folder / "status.json", {"state": "running", "stage": stage, "progress": float(progress)})
-        if "Square-pixel search diagnosis:" in stage:
+        if "Square-pixel search diagnosis:" in stage or "exit / incident" in stage or "Final FFT" in stage:
             print(stage, flush=True)
     try:
         request = json.loads((folder / "request.json").read_text())
         report("Loading abTEM")
         spec = SimulationSpec.from_dict(request["spec"])
-        meta, arrays = simulate(spec, report, request.get("prepare_only", False))
+        meta, arrays = simulate(spec, report, request.get("prepare_only", False), wave_folder=request.get("wave_folder"))
         np.savez_compressed(folder / "arrays.npz", **arrays)
         write_json(folder / "result.json", meta)
         status = {"state": "complete", "stage": "Complete", "progress": 1.}

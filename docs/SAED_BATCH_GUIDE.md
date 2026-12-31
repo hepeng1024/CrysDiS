@@ -16,6 +16,16 @@ Use the updated batch runner for these version-2 jobs. Older runners reject them
 
 **Inspect jobs:** use **Dynamical SAED > Open** to load a `.saed-job.json` into all simulation controls without starting a calculation. The Calculation menu shows locked repeats and, for rotation series, a per-angle table. **Edit repeats** releases the plan for manual editing; checking Auto square-pixel search requests a new local search. Editing the rotation schedule also releases the plan with a notification. Manual repeats support 1 to 100; previously automatic choices above 100 remain supported as locked plans and offer **New search** instead of manual editing.
 
+## Vertical Stacks, Selected Areas and Exit Waves
+
+Use the **same updated source build and scientific libraries** for export, calculation and merge. Released v0.3.0 runners do not understand version-4 jobs. Choose **Multislice > Single pattern**, prepare the stack, review the common cell, adjustments and contacts, and export normally. Stack export builds one common repeat to lock the grain matches, reference cells, layer slices, lateral repeats and grid. It does not run diffraction. A receiving runner checks the lock and its local resources; it cannot silently search for a smaller geometry. Use the same master-seed assignment, unequal group sizes and merge commands below.
+
+Selected areas are frames of one result, not extra propagation jobs. Optional **Save complex exit waves** writes one unmasked wave per configuration, not one per selected area. Budget approximately Nx times Ny times 8 bytes (32-bit components) or 16 bytes (64-bit components) per configuration, using the propagation grid, plus space for projects, checkpoints and any upload copies.
+
+- Ordinary jobs put waves beside the result in `<stem>.saed.waves/`. Distributed jobs save `config_0001.saed-wave.zip` etc. alongside the corresponding `.saed-config.zip` checkpoints. Preserve both for resume. The runner verifies requested waves before skipping a checkpoint.
+- Merge **checkpoints**, not wave files. Intensity merging does not require moving the waves. For replay, collect exactly the corresponding wave files with their original names (only the included IDs for a partial result). Open the merged `.saed.zip`, change observation settings under **Selected area & waves**, choose **Reprocess waves**, and select those files. A mismatched or corrupt file is rejected. Save the new result separately.
+- To inspect excess spots without launching any more calculations, open a combined pattern and use **Compare** to load independently calculated reference results. Keep voltage, orientation, apertures and normalization comparable.
+
 ## Configuration Checkpoints and Multiple Computers
 
 This optional workflow is for **multislice** with thermal displacements and/or mixed or partial occupancies. Bloch waves uses an averaged periodic potential, not independent configurations. An ordered specimen with thermal displacements disabled needs only one ordinary calculation.
