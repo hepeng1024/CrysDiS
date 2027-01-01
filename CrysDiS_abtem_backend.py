@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
+import CrysDiS_numerics as numerics
 
 PROJECT_FORMAT = "crysdis-saed"
 JOB_FORMAT = "crysdis-saed-job"
@@ -83,6 +84,11 @@ class SimulationSpec:
     sampling_angstrom: float = .05
     slice_angstrom: float = 1.
     projection: str = "finite"
+    grid_mode: str = "commensurate"
+    slice_mode: str = "uniform"
+    propagator: str = "exact"
+    bloch_equation: str = "exact"
+    numerical_plan: list[dict] | None = None
     repeat_x: int = 3
     repeat_y: int = 3
     auto_square_pixels: bool = False
@@ -114,10 +120,11 @@ class SimulationSpec:
     apertures: list[dict] = field(default_factory=list)
     padding: str = "native"
     wave_storage: str = "off"
+    control: dict | None = None
 
     @property
     def extended(self):
-        return bool(self.stack or self.apertures or self.padding != "native" or self.wave_storage != "off")
+        return bool(self.stack or self.control or self.apertures or self.padding != "native" or self.wave_storage != "off")
 
     @classmethod
     def from_dict(cls, values: dict) -> "SimulationSpec":
@@ -134,6 +141,8 @@ class SimulationSpec:
         choices = {"method": ("bloch", "multislice"), "experiment": ("single", "thickness", "rotation", "precession"),
                    "rotation_axis": ("x", "y", "z"), "parametrization": ("lobato", "kirkland"),
                    "projection": ("finite", "infinite"), "precision": ("float32", "float64"),
+                   "grid_mode": ("plain", "commensurate"), "slice_mode": tuple(numerics.MODES),
+                   "propagator": ("exact", "fresnel"), "bloch_equation": ("exact", "conventional"),
                    "detector_grid_target": DETECTOR_GRID_TARGETS,
                    "occupancy_mode": ("auto", "average", "sampled"), "centering": ("P", "F", "I", "A", "B", "C", "auto")}
         for key, allowed in choices.items():
@@ -162,6 +171,13 @@ class SimulationSpec:
         for name in ("thermal", "allow_transform", "auto_square_pixels"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"Invalid {name} switch.")
+        if self.numerical_plan is not None:
+            count = self.series_count if self.experiment == "rotation" else 1
+            if (self.method != "multislice" or self.auto_square_pixels
+                    or not isinstance(self.numerical_plan, list) or len(self.numerical_plan) != count):
+                raise ValueError("Expected one locked numerical plan per specimen orientation.")
+            for plan in self.numerical_plan:
+                numerics.validate_plan(plan)
         if self.repeat_plan is not None:
             count = self.series_count if self.experiment == "rotation" else 1
             if (self.method != "multislice" or self.auto_square_pixels
@@ -200,7 +216,10 @@ class SimulationSpec:
         if self.stack is not None:
             from CrysDiS_stack import validate_stack
             validate_stack(self)
-        if self.extended and (self.method != "multislice" or self.experiment != "single"):
+        if self.control is not None:
+            from CrysDiS_stack import validate_control
+            validate_control(self)
+        elif self.extended and (self.method != "multislice" or self.experiment != "single"):
             raise ValueError("Stacks, exit waves and apertures require Multislice / Single pattern.")
         from CrysDiS_observation import validate_settings
         validate_settings(self)
@@ -267,7 +286,8 @@ def orientation_matrix(cell, zone, horizontal=None, roll_deg=0.) -> np.ndarray:
 def base_atoms(spec: SimulationSpec):
     from ase import Atoms
     cell = np.asarray(spec.source["cell_angstrom"])
-    transform = orientation_matrix(cell, spec.zone, spec.horizontal, spec.roll_deg)
+    transform = (np.asarray(spec.control["frame"]) if spec.control else
+                 orientation_matrix(cell, spec.zone, spec.horizontal, spec.roll_deg))
     sites = spec.source["sites"]
     atoms = Atoms([s["symbol"] for s in sites], scaled_positions=[s["fractional"] for s in sites],
                   cell=cell @ transform, pbc=True)
@@ -335,7 +355,7 @@ def square_pixel_score(lx, ly, dx, dy, target):
     return 4 * np.log(lx / ly)**2 + np.log(dx / target)**2 + np.log(dy / target)**2
 
 
-def square_pixel_diagnosis(spec, lengths, atoms_per_repeat, nz, resources=None):
+def square_pixel_diagnosis(spec, lengths, atoms_per_repeat, nz, resources=None, *, positions=None):
     """Estimate a target-oriented alternative without allocating atoms or FFT arrays."""
     resources = compute_resources(spec, resources)
     xy = np.asarray(lengths[:2], dtype=float)
@@ -365,7 +385,8 @@ def square_pixel_diagnosis(spec, lengths, atoms_per_repeat, nz, resources=None):
     repeats = best[2:]
     extent = xy * repeats
     shape = detector_grid_shape(extent, spec.max_angle_mrad, spec.voltage_kv)
-    grid = np.ceil(extent / spec.sampling_angstrom).astype(int)
+    grid = (numerics.grid_for(positions, lengths, repeats, spec) if positions is not None
+            else np.ceil(extent / spec.sampling_angstrom).astype(int))
     atoms = int(atoms_per_repeat) * int(nz) * math.prod(repeats)
     working, total = multislice_memory_bytes(spec, grid, shape, resources)
     one_worker, one_total = multislice_memory_bytes(spec, grid, shape, RuntimeResources(1, resources.memory_mb))
@@ -432,7 +453,7 @@ def square_pixel_diagnosis_text(search):
     return "\n".join(lines)
 
 
-def square_pixel_repeats(spec, lengths, atoms_per_repeat, nz, resources=None):
+def square_pixel_repeats(spec, lengths, atoms_per_repeat, nz, resources=None, *, positions=None):
     """Search physical tiling, without interpolating intensities or straining a cell."""
     xy = np.asarray(lengths[:2], dtype=float)
     info = beam_sampling_info(spec.voltage_kv, spec.sampling_angstrom)
@@ -451,31 +472,49 @@ def square_pixel_repeats(spec, lengths, atoms_per_repeat, nz, resources=None):
                          "Use a smaller cell/orientation or coarser XY sampling.")
     ys = np.arange(1, maximum[1] + 1)
     ly = xy[1] * ys
-    gy = np.ceil(ly / spec.sampling_angstrom).astype(int)
+    gy = np.ceil(ly / spec.sampling_angstrom - 1e-10).astype(int)
     qmax = spec.max_angle_mrad / (1000 * wavelength)
     dy = 2 * np.ceil(qmax * ly).astype(int) + 1
     frames = spec.series_count if spec.experiment in {"rotation", "thickness"} else 1
     resources = compute_resources(spec, resources)
     bytes_per_grid = (16 if spec.precision == "float64" else 8) * 16 * resources.workers
-    best = None
-    for x in range(1, int(maximum[0]) + 1):
+    # First rank with lower bounds. Only ask abTEM for precise commensurate
+    # dimensions of contenders; the two grid axes are independent.
+    import heapq
+    gx = np.ceil(xy[0] * np.arange(1, maximum[0]+1) / spec.sampling_angstrom - 1e-10).astype(int)
+    if spec.extended:
+        bytes_per_grid += 64  # minimum footprint of the final observation FFT
+    heap = []
+    def rank(x):
         lx = xy[0] * x
-        gx = math.ceil(lx / spec.sampling_angstrom)
         dx = 2 * math.ceil(qmax * lx) + 1
-        memory = gx * gy * bytes_per_grid + dx * dy * 16 * frames
+        memory = gx[x-1] * gy * bytes_per_grid + dx * dy * 16 * frames
         allowed = ((atoms_per_repeat * nz * x * ys <= MAX_ATOMS) &
-                   (memory <= resources.memory_bytes) & (dy <= gy) & (dx <= gx))
-        # Favor equal reciprocal steps as well as the requested number of samples.
+                   (memory <= resources.memory_bytes) & (dy <= gy) & (dx <= gx[x-1]) &
+                   (gx[x-1] <= spec.max_grid_points) & (gy <= spec.max_grid_points))
         score = square_pixel_score(lx, ly, dx, dy, spec.detector_grid_target)
         score[~allowed] = np.inf
         index = int(np.argmin(score))
-        candidate = (float(score[index]), x * int(ys[index]), x, int(ys[index]))
-        if np.isfinite(candidate[0]) and (best is None or candidate < best):
-            best = candidate
-    if best is None:
+        if np.isfinite(score[index]):
+            heapq.heappush(heap, (float(score[index]), x * int(ys[index]), x, int(ys[index])))
+
+    for x in range(1, int(maximum[0]) + 1):
+        rank(x)
+    while heap:
+        _, _, x, y = heapq.heappop(heap)
+        repeats = (x, y)
+        if positions is None or spec.grid_mode == "plain":
+            break
+        grid = numerics.grid_for(positions, lengths, repeats, spec)
+        gx[x-1], gy[y-1] = grid
+        dx = 2 * math.ceil(qmax * (xy[0] * x)) + 1
+        memory = gx[x-1] * gy[y-1] * bytes_per_grid + dx * dy[y-1] * 16 * frames
+        if max(grid) <= spec.max_grid_points and memory <= resources.memory_bytes:
+            break
+        rank(x)
+    else:
         raise ValueError("Square-pixel search found no tiling within the atom, grid and memory limits. "
                          "Reduce thickness/series size or workers, or raise Memory budget only if RAM permits.")
-    repeats = best[2:]
     extent = xy * repeats
     shape = detector_grid_shape(extent, spec.max_angle_mrad, spec.voltage_kv)
     search = dict(target=spec.detector_grid_target, detector_grid=shape.tolist(),
@@ -483,7 +522,8 @@ def square_pixel_repeats(spec, lengths, atoms_per_repeat, nz, resources=None):
         pixel_aspect_ratio=float(max(extent) / min(extent)),
         target_reached=bool(np.max(abs(shape / spec.detector_grid_target - 1)) <= .05))
     if not search["target_reached"]:
-        search["diagnosis"] = square_pixel_diagnosis(spec, lengths, atoms_per_repeat, nz, resources)
+        search["diagnosis"] = square_pixel_diagnosis(spec, lengths, atoms_per_repeat, nz, resources,
+                                                    positions=positions)
     return repeats, search
 
 
@@ -533,21 +573,34 @@ def plan_multislice(spec: SimulationSpec, atoms, *, include_geometry=False, reso
         from CrysDiS_stack import plan_stack
         return plan_stack(spec, resources, include_geometry)
     orthogonal, affine, populations, disordered = orthogonal_repeat(spec, atoms)
+    if spec.control:
+        from CrysDiS_stack import matched_repeat
+        orthogonal, affine = matched_repeat(spec, atoms.cell.array, orthogonal, affine, resources)
     change = float(np.max(np.abs(affine - np.eye(3))) * 100)
-    target = (spec.series_stop if spec.experiment == "thickness" else spec.thickness_nm) * 10
+    target = (spec.series_stop * 10 if spec.control else
+              numerics.depth_for(spec.series_stop if spec.experiment == "thickness" else spec.thickness_nm,
+                                 spec.slice_angstrom, spec.slice_mode))
+    if target > 10000 + 1e-7:
+        raise ValueError("Fixed slices make the specimen thicker than 1000 nm. Reduce the requested thickness.")
     nz = max(1, math.ceil(target / orthogonal.cell[2, 2]))
+    sites = orthogonal.positions[orthogonal.positions[:, 2] < target - 1e-7]
+    if not len(sites):
+        raise ValueError("The selected slab contains no atoms.")
     repeats = (spec.repeat_x, spec.repeat_y)
     search = None
     if spec.repeat_plan is not None:
         repeats = tuple(spec.repeat_plan[orientation_index if spec.experiment == "rotation" else 0])
     elif spec.auto_square_pixels:
-        repeats, search = square_pixel_repeats(spec, orthogonal.cell.lengths(), len(orthogonal), nz, resources)
+        repeats, search = square_pixel_repeats(spec, orthogonal.cell.lengths(), len(orthogonal), nz, resources,
+                                               positions=sites)
     if len(orthogonal) * repeats[0] * repeats[1] * nz > MAX_ATOMS:
         raise ValueError(f"Prepared slab would exceed {MAX_ATOMS:,} atoms before the thickness cut. Reduce thickness or lateral repetitions.")
     extent = orthogonal.cell.lengths()[:2] * repeats
-    grid = np.ceil(extent / spec.sampling_angstrom).astype(int)
+    grid = (np.array(spec.control["grid"]) if spec.control else
+            numerics.grid_for(sites, orthogonal.cell.lengths(), repeats, spec))
     detector_grid = detector_grid_shape(extent, spec.max_angle_mrad, spec.voltage_kv)
-    slices = math.ceil(target / spec.slice_angstrom)
+    sizes, layer = numerics.single_schedule(orthogonal, target, spec)
+    slices = len(sizes)
     if max(grid) > spec.max_grid_points or slices > 20000:
         raise ValueError(f"Requested grid/slices are too large ({grid.tolist()}, {slices} slices). "
                          f"The FFT grid edge limit is {spec.max_grid_points}. Use coarser sampling or a smaller slab; "
@@ -571,6 +624,7 @@ def plan_multislice(spec: SimulationSpec, atoms, *, include_geometry=False, reso
         "configurations": (len(spec.configuration_indices) if spec.configuration_indices is not None
                            else spec.configurations) if spec.thermal or disordered else 1}
     details.update(repeat_xy=list(repeats), detector_grid_estimate=detector_grid.tolist())
+    numerics.resolve(spec, details, sizes, [layer], orientation_index)
     if spec.extended:
         from CrysDiS_observation import preflight
         preflight(spec, details, resources)
@@ -589,8 +643,8 @@ def prepare_multislice(spec: SimulationSpec, atoms, *, include_geometry=False, r
         if spec.repeat_plan is not None:
             raise ValueError(f"{exc} Saved repeats were not changed; no new search was performed.") from exc
         raise
-    target = (spec.series_stop if spec.experiment == "thickness" else spec.thickness_nm) * 10
-    nz = 1 if spec.stack else max(1, math.ceil(target / orthogonal.cell[2, 2]))
+    target = details["slab_cell_nm"][2][2] * 10
+    nz = 1 if spec.stack else max(1, math.ceil(target / orthogonal.cell[2, 2] - 1e-10))
     slab = orthogonal * (*details["repeat_xy"], nz)
     slab = slab[slab.positions[:, 2] < target - 1e-7]
     slab.cell[2, 2] = target
@@ -689,8 +743,7 @@ def specimen_frame_summary(meta, index):
         cell[2, 2] = frame["thickness_nm"]
         preview = dict(cell_nm=cell.tolist(), atom_count_upper_bound=count, atom_count=retained)
         details["slab_cell_nm"] = preview["cell_nm"]
-        full_thickness = geometry["preflight"]["slab_cell_nm"][2][2]
-        details["slices"] = round(frame["thickness_nm"] / full_thickness * geometry["preflight"]["slices"])
+        details["slices"] = numerics.frame_slices(geometry["preflight"], frame["thickness_nm"])
     result = dict(meta, preview=preview, preview_repeat=geometry["preview"], preview_preflight=details,
                   preview_angle_deg=frame["angle_deg"], preview_thickness_nm=frame["thickness_nm"],
                   deferred_specimen_index=index)
@@ -721,8 +774,7 @@ def specimen_frame_meta(meta, index):
         slab.cell[2, 2] = thickness
         preview = preview_atoms(slab, preview_source(meta["spec"]))
         details["slab_cell_nm"] = preview["cell_nm"]
-        full_thickness = geometry["preflight"]["slab_cell_nm"][2][2]
-        details["slices"] = round(frame["thickness_nm"] / full_thickness * geometry["preflight"]["slices"])
+        details["slices"] = numerics.frame_slices(geometry["preflight"], frame["thickness_nm"])
     result = dict(meta, preview=preview, preview_repeat=geometry["preview"], preview_preflight=details, preview_angle_deg=frame["angle_deg"],
                   preview_thickness_nm=frame["thickness_nm"])
     counts = meta.get("configuration_atom_counts")
@@ -762,14 +814,16 @@ def simulate(spec: SimulationSpec, report: Callable = lambda *a, **k: None, prep
 def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=False, include_potential=True, wave_folder=None):
     import abtem
     import CrysDiS_observation as observation
+    if abtem.__version__ != numerics.ENGINE:
+        raise ValueError(f"This backend requires abTEM {numerics.ENGINE}; found {abtem.__version__}.")
+    from abtem.multislice import FourierMultislice
     from abtem.bloch import BlochWaves, StructureFactor
     from scipy.spatial.transform import Rotation
-    import importlib.metadata
 
     resources = compute_resources(spec, resources)
     start = time.monotonic()
     atoms, occupancy = base_atoms(spec)
-    meta = {"spec": asdict(spec), "versions": {p: importlib.metadata.version(p) for p in ("abtem", "ase", "numpy")},
+    meta = {"spec": asdict(spec), "versions": scientific_versions(),
             "warnings": [], "frames": [], "method": spec.method, "preview": preview_atoms(atoms, spec.source, merge_sites=True)}
     arrays: dict[str, np.ndarray] = {}
     compact_preview = bool((compact_preview or spec.extended) and not prepare_only and spec.method == "multislice"
@@ -814,6 +868,7 @@ def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=Fal
                                  parametrization=spec.parametrization, occupancy=occupancy,
                                  thermal_sigma=sigmas_for(spec, oriented) if spec.thermal else 0., centering=centering)
             bw = BlochWaves(sf, energy=spec.voltage_kv * 1000, sg_max=spec.sg_max_inv_nm / 10,
+                            use_wave_eq="exact" if spec.bloch_equation == "exact" else False,
                             g_max=spec.g_max_inv_nm / 10, centering=centering)
             estimate = bw.structure_matrix_nbytes * 8
             meta["preflight"] = {"beams": len(bw), "working_memory_estimate_mb": round(estimate / 1024**2, 1)}
@@ -848,16 +903,27 @@ def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=Fal
                 resources=resources, orientation_index=angle_index)
             repeat_preview = details.pop("repeat_preview", None)
             meta["preflight"] = details
+            plan = details["numerics"]
+            measurements = ", ".join(f"{d/10:.7g}" for d in plan["depths"]) if spec.control else f"{plan['depths'][-1]/10:.7g}"
+            report(f"Grid {plan['grid']}, {details['slices']} slices, exit {measurements} nm", angle_index / len(angles))
+            for i, layer in enumerate(details["layer_reports"], 1):
+                if abs(layer["requested_nm"] - layer["actual_nm"]) > 1e-9:
+                    meta["warnings"].append(f"Layer {i}: fixed slices changed {layer['requested_nm']:g} nm "
+                                            f"to {layer['actual_nm']:.8g} nm.")
             if spec.extended:
                 details["references"] = details.get("stack_plan", {}).get("references", [reference_cell.tolist()])
+                if (spec.control and spec.slice_mode == "fixed"
+                        and not math.isclose(plan["sizes"][-1], spec.slice_angstrom, abs_tol=1e-8)):
+                    meta["warnings"].append(f"Matched control: shortened the last slice to {plan['sizes'][-1]:.7g} \u00c5 "
+                                            "to reach the full stack thickness.")
                 report(f"Final FFT {details['fft_grid']}; exit waves {details['wave_bytes']/1e6:.2f} MB", 0.)
                 if spec.stack:
-                    meta["warnings"].append("Vertical stack: boundary convergence not tested. Indices denote candidate grain reflections, not separate phase intensities.")
+                    meta["warnings"].append("Vertical stack: boundary convergence not tested. Indices denote candidate layer reflections, not separate phase intensities.")
                     for i, gap in enumerate(details["interface_distances"]):
-                        if gap is not None and gap < 1.5:
+                        if gap is not None and details["contacts"][i]["count"]:
                             meta["warnings"].append(
                                 f"Interface {i+1}: the closest sites in layers {i+1} and {i+2} are only {gap:.4g} \u00c5 apart. "
-                                "Both sites were kept. Check grain shifts and layer thicknesses.")
+                                "Both sites were kept. Check layer shifts and thicknesses.")
                 if spec.apertures:
                     meta["warnings"].append("The aperture selects the wave after it leaves the specimen. "
                                             "It broadens spots and cannot remove scattering that already entered the selected area.")
@@ -909,9 +975,9 @@ def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=Fal
                 geometry_index = len(meta["specimen_geometries"])
                 meta["specimen_geometries"].append(dict(preview=repeat_preview, preflight=details,
                                                         repeat_xy=details["repeat_xy"]))
-            nslices = details["slices"]
-            slices = tuple(details["stack_plan"]["slices"]) if spec.stack else spec.slice_angstrom
-            selected = tuple(sorted({int(round(t / (slab.cell[2, 2] / nslices))) - 1 for t in thicknesses}))
+            slices = tuple(plan["sizes"])
+            selected = tuple(plan["exits"])
+            algorithm = FourierMultislice(order="exact" if spec.propagator == "exact" else 1)
             # Exit indices -1 and n-1 mean the entrance and the exit of slice n.
             stored_frames = len(selected) * (len(angles) if spec.experiment == "rotation" else 1)
             output_bytes = math.prod(details["detector_grid_estimate"]) * 8 * stored_frames
@@ -934,20 +1000,26 @@ def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=Fal
                 atom_counts.append(len(config))
                 ensemble = (abtem.FrozenPhonons(config, num_configs=1, sigmas=sigmas_for(spec, config), seed=thermal_seed)
                             if spec.thermal else config)
-                potential = abtem.Potential(ensemble, sampling=spec.sampling_angstrom, slice_thickness=slices,
+                potential = abtem.Potential(ensemble, gpts=tuple(plan["grid"]), slice_thickness=slices,
                                             parametrization=spec.parametrization, projection=spec.projection, exit_planes=selected)
+                if (tuple(potential.gpts) != tuple(plan["grid"]) or len(potential) != len(slices)
+                        or tuple(potential.exit_planes) != selected
+                        or not np.allclose(potential.exit_thicknesses, plan["depths"], atol=1e-7, rtol=1e-10)):
+                    raise ValueError("abTEM grid or measurement depths disagree with the prepared specimen.")
                 wave = abtem.PlaneWave(energy=spec.voltage_kv * 1000)
                 if spec.experiment == "precession":
                     wave.tilt = (spec.precession_mrad * np.cos(np.deg2rad(angle)), spec.precession_mrad * np.sin(np.deg2rad(angle)))
-                exit_wave = wave.multislice(potential)
-                if spec.experiment == "single":
+                exit_wave = wave.multislice(potential, algorithm=algorithm)
+                if spec.experiment == "single" or spec.control:
                     exit_wave = exit_wave.compute()
-                    psi = exit_wave.array.reshape(exit_wave.array.shape[-2:])
-                    ratio = float(np.mean(np.abs(psi)**2, dtype=np.float64))
-                    meta.setdefault("exit_intensity", []).append(ratio)
-                    report(f"Configuration {ci+1}: full exit / incident intensity = {ratio:.7g}", ordinal/nconfigs)
-                    if ratio < .95 or ratio > 1.0001:
-                        meta["warnings"].append("Check full-wave intensity balance and sampling convergence.")
+                    psi = exit_wave.array.reshape(observation.wave_shape(spec, details["grid"]))
+                    ratios = [float(np.mean(np.abs(plane)**2, dtype=np.float64))
+                              for plane in (psi if spec.control else [psi])]
+                    meta.setdefault("exit_intensity", []).append(ratios if spec.control else ratios[0])
+                    for depth, ratio in zip(plan["depths"], ratios):
+                        report(f"Configuration {ci+1} at {depth/10:g} nm: full exit / incident intensity = {ratio:.7g}", ordinal/nconfigs)
+                        if ratio < .95 or ratio > 1.0001:
+                            meta["warnings"].append("Check full-wave intensity balance and sampling convergence.")
                     if spec.extended:
                         observation.observe(spec, details, psi, arrays, nconfigs)
                         if spec.wave_storage != "off":
@@ -996,7 +1068,7 @@ def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=Fal
             if angle_index == 0 and include_potential:
                 # Stream the static projection instead of materializing a full 3D potential.
                 preview_config = sampled_atoms(slab, populations, np.random.default_rng(configuration_seeds(spec.seed, 0)[0])) if details["disordered"] else slab
-                pp = abtem.Potential(preview_config, sampling=max(spec.sampling_angstrom, .15),
+                pp = abtem.Potential(preview_config, gpts=tuple(plan["grid"]),
                                      slice_thickness=slices, parametrization=spec.parametrization, projection=spec.projection)
                 projected = np.zeros(pp.gpts, dtype=float)
                 for potential_slice in pp.generate_slices():
@@ -1021,7 +1093,8 @@ def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=Fal
         if spec.experiment == "precession":
             arrays["intensities"] = intensities.mean(axis=0, keepdims=True)
             arrays["positions"] = (np.asarray(keys) @ np.linalg.inv(atoms.cell.array).T * 10)[None]
-            meta["frames"] = [{"thickness_nm": spec.thickness_nm, "angle_deg": 0.}]
+            depth = meta["preflight"]["slab_cell_nm"][2][2] if spec.method == "multislice" else spec.thickness_nm
+            meta["frames"] = [{"thickness_nm": depth, "angle_deg": 0.}]
         if not all(np.isfinite(a).all() for a in arrays.values()):
             raise ValueError("Calculation produced nonfinite values; review numerical settings.")
     meta["elapsed_seconds"] = round(time.monotonic() - start, 3)
@@ -1043,47 +1116,35 @@ def project_bytes(spec: SimulationSpec, result: tuple[dict, dict] | None = None)
     return out.getvalue()
 
 
+def scientific_versions():
+    from importlib.metadata import version
+    return {name: version(name) for name in ("abtem", "ase", "numpy", "scipy")}
+
+
 def frozen_job_spec(spec: SimulationSpec, prepared=()) -> SimulationSpec:
-    """Freeze current auto-search choices locally, reusing only matching preparation results."""
+    """Freeze the actual grid, slice widths and measurements for every orientation."""
     spec = SimulationSpec.from_dict(asdict(spec))
-    if spec.stack:
-        if not spec.stack.get("plan"):
-            _, _, _, details = plan_multislice(spec, None)
-            spec.stack["plan"] = details["stack_plan"]
-            spec.repeat_x, spec.repeat_y = details["repeat_xy"]
-            spec.repeat_plan = [details["repeat_xy"]]
-            spec.auto_square_pixels = False
-            spec.validate()
-        return spec
-    if spec.method != "multislice" or not spec.auto_square_pixels:
+    if spec.method != "multislice" or spec.numerical_plan is not None:
         return spec
     angles = (np.linspace(spec.series_start, spec.series_stop, spec.series_count)
               if spec.experiment == "rotation" else np.array([0.]))
-    chosen = {}
+    found = {}
     for meta in prepared:
-        if not meta:
+        if not meta or {"control": None, **meta.get("spec", {})} != asdict(spec):
             continue
-        try:
-            matching = asdict(SimulationSpec.from_dict(meta["spec"])) == asdict(spec)
-        except (ValueError, KeyError, TypeError):
-            matching = False
-        if not matching:
-            continue
+        def remember(angle, details):
+            index = int(np.argmin(abs(angles - angle)))
+            if abs(angles[index] - angle) < 1e-8 and "numerics" in details:
+                found[index] = details
+        remember(meta.get("preview_angle_deg", 0.), meta.get("preview_preflight", meta.get("preflight", {})))
         for frame in meta.get("specimen_frames", []):
-            index = int(np.argmin(abs(angles - frame["angle_deg"])))
-            if abs(angles[index] - frame["angle_deg"]) < 1e-8:
-                geometry = meta["specimen_geometries"][frame["geometry"]]
-                chosen.setdefault(index, list(geometry["repeat_xy"]))
-        # Prepare inspects only the initial orientation, even for rotation series.
-        if abs(meta.get("preview_angle_deg", 0.) - angles[0]) < 1e-8:
-            details = meta.get("preview_preflight", meta.get("preflight", {}))
-            if "repeat_xy" in details:
-                chosen.setdefault(0, list(details["repeat_xy"]))
-    if len(chosen) < len(angles):
+            geometry = meta["specimen_geometries"][frame["geometry"]]
+            remember(frame["angle_deg"], geometry.get("preflight", {}))
+    if len(found) < len(angles):
         from scipy.spatial.transform import Rotation
         atoms, _ = base_atoms(spec)
         for index, angle in enumerate(angles):
-            if index in chosen:
+            if index in found:
                 continue
             oriented = atoms.copy()
             if spec.experiment == "rotation":
@@ -1091,42 +1152,48 @@ def frozen_job_spec(spec: SimulationSpec, prepared=()) -> SimulationSpec:
                 oriented.positions[:] = oriented.positions @ r.T
                 oriented.cell[:] = oriented.cell.array @ r.T
             try:
-                _, _, _, details = plan_multislice(spec, oriented)
+                _, _, _, found[index] = plan_multislice(spec, oriented, orientation_index=index)
             except ValueError as exc:
-                raise ValueError(f"Cannot lock repeats for orientation {index + 1} ({angle:g} deg): {exc}") from exc
-            chosen[index] = details["repeat_xy"]
-    spec.repeat_plan = [chosen[index] for index in range(len(angles))]
+                raise ValueError(f"Cannot lock geometry for orientation {index+1} ({angle:g} deg): {exc}") from exc
+    spec.numerical_plan = [found[i]["numerics"] for i in range(len(angles))]
+    spec.repeat_plan = [p["repeat_xy"] for p in spec.numerical_plan]
     spec.repeat_x, spec.repeat_y = spec.repeat_plan[0]
     spec.auto_square_pixels = False
+    if spec.stack:
+        spec.stack["plan"] = found[0]["stack_plan"]
     spec.validate()
     return spec
 
 
 def job_bytes(spec: SimulationSpec, name: str = "", *, prepared=()) -> bytes:
+    versions = scientific_versions()
+    if versions["abtem"] != numerics.ENGINE:
+        raise ValueError(f"Export requires abTEM {numerics.ENGINE}.")
     spec = frozen_job_spec(spec, prepared)
-    # Older runners must reject locked plans rather than re-run an automatic search.
-    version = 4 if spec.extended else 3 if spec.configuration_indices is not None else 2 if spec.repeat_plan is not None else 1
-    data = asdict(spec)
-    if not spec.extended:
-        for key in ("stack", "apertures", "padding", "wave_storage"):
-            data.pop(key)
-    return (json.dumps(dict(format=JOB_FORMAT, version=version, name=name or spec.source.get("name", "saed"),
-                            spec=data), indent=2, allow_nan=False) + "\n").encode("utf-8")
+    job = dict(format=JOB_FORMAT, version=5, name=name or spec.source.get("name", "saed"),
+               versions=versions, spec=asdict(spec))
+    return (json.dumps(job, indent=2, allow_nan=False) + "\n").encode("utf-8")
 
 
 def read_job(data: bytes) -> tuple[str, SimulationSpec]:
     if len(data) > MAX_PROJECT_BYTES:
         raise ValueError("Job file exceeds the import limit.")
     info = json.loads(data)
-    if (not isinstance(info, dict) or info.get("format") != JOB_FORMAT or info.get("version") not in (1, 2, 3, 4)
+    if (not isinstance(info, dict) or info.get("format") != JOB_FORMAT or info.get("version") != 5
             or not isinstance(info.get("spec"), dict)):
-        raise ValueError("Unsupported SAED job format/version. Export this job from CrysDiS again.")
+        raise ValueError("Unsupported or legacy SAED job. Use its original CrysDiS and abTEM environment "
+                         "or re-export the experiment with the current solver.")
     name = info.get("name", "saed")
     if not isinstance(name, str) or not name.strip() or len(name) > 500:
         raise ValueError("Job name must contain 1 to 500 characters.")
+    versions = scientific_versions()
+    if info.get("versions") != versions or versions["abtem"] != numerics.ENGINE:
+        raise ValueError(f"Job requires matching scientific libraries: {info.get('versions')}. Installed: {versions}.")
     spec = SimulationSpec.from_dict(info["spec"])
-    if spec.extended and (info["version"] != 4 or spec.auto_square_pixels or (spec.stack and not spec.stack.get("plan"))):
-        raise ValueError("Extended jobs must include fixed geometry. Export this job again.")
+    if spec.method == "multislice" and (spec.numerical_plan is None or not spec.repeat_plan
+            or (spec.stack and not spec.stack.get("plan"))
+            or [p["repeat_xy"] for p in spec.numerical_plan] != spec.repeat_plan):
+        raise ValueError("Multislice jobs require fixed geometry, grid, slices and exit planes. Export again.")
     return name, spec
 
 
@@ -1158,6 +1225,13 @@ def configuration_job_groups(spec: SimulationSpec, groups=1, *, group_sizes=None
     return jobs
 
 
+def project_settings(values):
+    """Show historical controls without modifying the recorded result settings."""
+    if "grid_mode" not in values:
+        values = dict(values, grid_mode="plain", propagator="fresnel", bloch_equation="conventional")
+    return SimulationSpec.from_dict(values)
+
+
 def read_project(data: bytes, *, max_bytes=MAX_PROJECT_BYTES) -> tuple[SimulationSpec, tuple[dict, dict] | None]:
     if type(max_bytes) is not int or max_bytes < 1:
         raise ValueError("Project import limit must be a positive byte count.")
@@ -1171,7 +1245,7 @@ def read_project(data: bytes, *, max_bytes=MAX_PROJECT_BYTES) -> tuple[Simulatio
         info = json.loads(archive.read("experiment.json"))
         if info.get("format") != PROJECT_FORMAT or info.get("version") != 1:
             raise ValueError("Unsupported SAED project version.")
-        spec = SimulationSpec.from_dict(info["spec"])
+        spec = project_settings(info["spec"])
         result = None
         if "result.json" in archive.namelist() and "arrays.npz" in archive.namelist():
             meta = json.loads(archive.read("result.json"))
@@ -1215,10 +1289,20 @@ def validate_result(meta, arrays):
         ids = arrays.get("grain_ids", np.empty(0))
         if (not spec.stack or ids.shape != (len(hkl),) or ids.dtype.kind not in "iu" or ids.min() < 0
                 or ids.max() >= len(spec.stack["grains"])):
-            raise ValueError("Invalid reflection grain indices.")
+            raise ValueError("Invalid reflection reference indices.")
     if spec.extended:
-        if n != max(1, len(spec.apertures)) or any(f"pixels_{i}" not in arrays for i in range(n)):
+        fields = max(1, len(spec.apertures))
+        if n != fields * (2 if spec.control else 1) or any(f"pixels_{i}" not in arrays for i in range(n)):
             raise ValueError("Missing selected-area detector data.")
+        if spec.control:
+            ratios = np.asarray(meta.get("exit_intensity"), float)
+            if (ratios.shape != (meta["preflight"]["configurations"], 2) or not np.isfinite(ratios).all()
+                    or meta["preflight"]["grid"] != spec.control["grid"]):
+                raise ValueError("Invalid matched control grid or exit-wave diagnostics.")
+            for i, frame in enumerate(meta["frames"]):
+                expected = spec.series_start if i < fields else spec.series_stop
+                if not math.isclose(frame["thickness_nm"], expected, abs_tol=1e-8):
+                    raise ValueError("Matched control depths disagree with the saved layer and stack.")
         details = meta["preflight"]
         grid = details["grid"]
         references = np.asarray(details["references"], float)
@@ -1268,7 +1352,7 @@ def validate_result(meta, arrays):
             if type(gi) is not int or not 0 <= gi < len(geometries) or ri != (0 if precession else i):
                 raise ValueError("Invalid specimen frame mapping.")
             t, angle = frame["thickness_nm"], frame["angle_deg"]
-            if not np.isfinite([t, angle]).all() or not 0 <= t <= 1000:
+            if not np.isfinite([t, angle]).all() or not 0 <= t <= 1000 + 1e-7:
                 raise ValueError("Invalid specimen frame coordinates.")
             if not precession and (t != meta["frames"][i]["thickness_nm"] or angle != meta["frames"][i]["angle_deg"]):
                 raise ValueError("Specimen and diffraction frames do not match.")
@@ -1319,14 +1403,25 @@ def validate_preview(preview, source):
         raise ValueError("Invalid preview cell.")
 
 
+def layer_labels(stack):
+    """Map stored reference IDs to physical layers, including shared legacy references."""
+    if not stack:
+        return []
+    labels = [[] for _ in stack["grains"]]
+    for index, layer in enumerate(stack["layers"], 1):
+        labels[layer["grain"]].append(f"L{index}")
+    return ["/".join(group) for group in labels]
+
+
 def reflection_csv(meta, arrays) -> bytes:
     out = io.StringIO()
     writer = csv.writer(out)
-    extra = (["grain"] if "grain_ids" in arrays else []) + (["area"] if meta.get("spec", {}).get("apertures") else [])
+    labels = layer_labels(meta.get("spec", {}).get("stack"))
+    extra = (["layer"] if "grain_ids" in arrays else []) + (["area"] if meta.get("spec", {}).get("apertures") else [])
     writer.writerow(["frame", "thickness_nm", "angle_deg", "h", "k", "l", "qx_nm^-1", "qy_nm^-1", "qz_nm^-1", "intensity", *extra])
     for i, frame in enumerate(meta["frames"]):
         for j, (hkl, position, intensity) in enumerate(zip(arrays["hkl"], arrays["positions"][i], arrays["intensities"][i])):
-            columns = ([int(arrays["grain_ids"][j])+1] if "grain" in extra else []) + ([i+1] if "area" in extra else [])
+            columns = ([labels[arrays["grain_ids"][j]]] if "layer" in extra else []) + ([i+1] if "area" in extra else [])
             writer.writerow([i+1, frame["thickness_nm"], frame["angle_deg"], *hkl, *position, f"{intensity:.12g}", *columns])
     return out.getvalue().encode()
 

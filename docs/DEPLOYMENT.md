@@ -34,7 +34,7 @@ http://localhost:8080
 
 This project is ready for Docker-based hosting.
 
-Standard builds now include abTEM 1.0.11 for Dynamical SAED. The old
+Standard builds now include abTEM 1.1.0 for Dynamical SAED. The old
 `CRYSDIS_ABTEM` build flag is no longer needed. This increases image size and
 installation time. Calculations run on the server, not the visitor's computer:
 the GUI's worker, atom and memory limits do not increase the hosting plan's
@@ -126,7 +126,7 @@ dependencies = [
     "pymatgen>=2024.0",
     "periodictable>=2.0",
     "platformdirs",
-    "abtem==1.0.11",
+    "abtem==1.1.0",
     "ase",
     "dask!=2025.12.*,!=2026.1.0,!=2026.1.1,>=2022.12.1",
     "threadpoolctl",

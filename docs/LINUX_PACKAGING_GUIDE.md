@@ -542,7 +542,7 @@ python -c "import abtem, ase, dask, numba, pyfftw, threadpoolctl, PyInstaller; p
 ```
 
 Use the current requirements, not the old helper's `pyinstaller>=6.0` minimum.
-abTEM 1.0.11 is pinned in the runtime requirements. ASE, Dask and threadpoolctl
+abTEM 1.1.0 is pinned in the runtime requirements. ASE, Dask and threadpoolctl
 are explicit dependencies; Numba, llvmlite, pyFFTW, Zarr and other dependencies are
 installed transitively. The packer collects abTEM data/source and version metadata
 in addition to the original scientific dependencies.
@@ -766,7 +766,7 @@ binary audit. Prefer a RHEL 9-compatible/glibc <=2.34 environment, and test on
 the actual destination. Do not declare CAEN compatibility from the audit alone.
 Never replace the host or CAEN system glibc as a workaround.
 
-Install current runtime/build requirements, including abTEM 1.0.11, and Conda
+Install current runtime/build requirements, including abTEM 1.1.0, and Conda
 libstdcxx-ng/libgcc-ng/bzip2/tk and xorg-libx11/xorg-libxdmcp/xorg-libxau/libxcb.
 Use an isolated crysdis-linux-build environment and confirm pip check is clean.
 Run preflight, a clean onedir build, the frozen

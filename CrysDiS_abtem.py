@@ -32,6 +32,7 @@ from nicegui import app, ui
 import CrysDiS_abtem_backend as backend
 import CrysDiS_multiphase_ui as multi
 from CrysDiS_stack import layer_slices
+import CrysDiS_numerics as numerics
 from CrysDiS_scene import THREE_SCENE_IMPORT, THREE_SCENE_OBJECTS
 
 _JOB_SLOT = threading.BoundedSemaphore(1)
@@ -807,12 +808,15 @@ def diffraction_colormap(name):
     return LinearSegmentedColormap.from_list(name, stops, N=256)
 
 
-def reflection_name(arrays, j):
-    prefix = f"G{int(arrays['grain_ids'][j])+1} " if "grain_ids" in arrays else ""
+def reflection_name(arrays, j, layers=None):
+    prefix = ""
+    if "grain_ids" in arrays:
+        ref = int(arrays["grain_ids"][j])
+        prefix = (layers[ref] if layers else f"L{ref+1}") + " "
     return prefix + "(" + ",".join(str(int(n)) for n in arrays["hkl"][j]) + ")"
 
 
-def visible_reflections(arrays, frame, direct=True, detector=False, divisor=1.):
+def visible_reflections(arrays, frame, direct=True, detector=False, divisor=1., layers=None):
     values = np.asarray(arrays["intensities"][frame], dtype=float) / divisor
     positions = arrays["positions"][frame]
     mask = values > 0
@@ -822,7 +826,7 @@ def visible_reflections(arrays, frame, direct=True, detector=False, divisor=1.):
         for axis, key in enumerate(("qx", "qy")):
             extent = arrays[f"{key}_{frame}"]
             mask &= (positions[:, axis] >= extent.min()) & (positions[:, axis] <= extent.max())
-    labels = [reflection_name(arrays, j) for j in np.flatnonzero(mask)]
+    labels = [reflection_name(arrays, j, layers) for j in np.flatnonzero(mask)]
     return positions[mask], values[mask], labels
 
 
@@ -929,9 +933,10 @@ def draw_index_labels(ax, positions, values, labels, color, shadow=False, gap=6.
 
 
 def specimen_view(points, view, radius):
-    direction, up = {"beam": ([0, 0, 1], [0, 1, 0]),
-                     "side": ([1, 0, 0], [0, 0, 1]),
-                     "oblique": ([5, -7, 5], [0, 0, 1])}[view]
+    # Camera positions are relative to the specimen, not the viewing direction.
+    direction, up = {"beam": ([0, 0, -1], [0, -1, 0]),
+                     "side": ([-1, 0, 0], [0, 0, -1]),
+                     "oblique": ([-5, 7, -5], [0, 0, -1])}[view]
     return fitted_specimen_view(points, direction, up, radius)
 
 
@@ -1098,7 +1103,6 @@ def static_specimen_png(meta, colors, repeat_colors, *, background="#000000", tr
         names = "XYZ"
         dimensions = f"{names[axes[0]]}: {high[0]-low[0]:.4g} nm    {names[axes[1]]}: {high[1]-low[1]:.4g} nm"
         captions = [dimensions]
-        shift_to_corner = np.zeros(3)
         if schematic_view:
             details = meta.get("preview_preflight", meta.get("preflight", {}))
             repeats = details.get("repeat_xy")
@@ -1115,8 +1119,6 @@ def static_specimen_png(meta, colors, repeat_colors, *, background="#000000", tr
                 drawing_cell[2, 2] = max(3 * cell[2, 2], min(frame_cell[2, 2], max(12 * cell[2, 2], 3 * cell[1, 1])))
             xy = (np.asarray(list(product((0, 1), repeat=3))) @ drawing_cell)[:, axes]
             low, high = xy.min(0), xy.max(0)
-            # Place one periodic repeat at the upper-left of the slab outline.
-            shift_to_corner[axes[1]] = max(0., high[1] - cell[axes[1], axes[1]])
         # Reserve text bands using rendered font bounds at every export resolution.
         plot_top = 2 * padding + draw.textbbox((0, 0), title, font=font, anchor="lt")[3]
         plot_bottom = h - padding
@@ -1132,16 +1134,17 @@ def static_specimen_png(meta, colors, repeat_colors, *, background="#000000", tr
             dimension_width = label_box[2] + size / 60 + 2 * padding + max(3, size / 240)
         scale = min((w - 4 * padding - dimension_width) / (high[0] - low[0] + .09),
                     (plot_bottom - plot_top) / (high[1] - low[1] + .09))
-        offset = np.array([(w - dimension_width) / 2, (plot_top + plot_bottom) / 2]) - (low + high) / 2 * [scale, -scale]
-        projected = xy * [scale, -scale] + offset
+        # Pixel rows increase downwards, like +Y in beam view and +Z in side view.
+        offset = np.array([(w - dimension_width) / 2, (plot_top + plot_bottom) / 2]) - (low + high) / 2 * scale
+        projected = xy * scale + offset
         bits = list(product((0, 1), repeat=3))
         for i, a in enumerate(bits):
             for j, b in enumerate(bits):
                 if j > i and sum(x != y for x, y in zip(a, b)) == 1:
                     draw.line([tuple(projected[i]), tuple(projected[j])], fill="#91A4B3", width=max(1, size // 1200))
         if schematic_view:
-            repeat_xy = (np.asarray(bits) @ cell + shift_to_corner)[:, axes]
-            repeat_xy = np.clip(repeat_xy, low, high) * [scale, -scale] + offset
+            repeat_xy = (np.asarray(bits) @ cell)[:, axes]
+            repeat_xy = np.clip(repeat_xy, low, high) * scale + offset
             for i, a in enumerate(bits):
                 for j, b in enumerate(bits):
                     if j > i and sum(x != y for x, y in zip(a, b)) == 1:
@@ -1157,13 +1160,12 @@ def static_specimen_png(meta, colors, repeat_colors, *, background="#000000", tr
 
         def project(points, ids):
             if schematic_view:
-                points = points + shift_to_corner
                 inside = ((points[:, axes] >= low - 1e-8) & (points[:, axes] <= high + 1e-8)).all(axis=1)
                 points, ids = points[inside], ids[inside]
-            pixels = np.rint(points[:, axes] * [scale, -scale] + offset).astype(int)
+            pixels = np.rint(points[:, axes] * scale + offset).astype(int)
             valid = (pixels[:, 0] >= 0) & (pixels[:, 0] < w) & (pixels[:, 1] >= 0) & (pixels[:, 1] < h)
             indices = pixels[valid, 1] * w + pixels[valid, 0]
-            z = points[valid, depth_axis]
+            z = -points[valid, depth_axis]
             order = np.argsort(z, kind="stable")[::-1]
             unique, first = np.unique(indices[order], return_index=True)
             chosen = order[first]
@@ -1214,15 +1216,13 @@ def static_specimen_png(meta, colors, repeat_colors, *, background="#000000", tr
                 for a in meta.get("spec", {}).get("apertures", []):
                     center = (low + high)/2 + (high-low) * [a["x"], a["y"]] / np.diag(frame_cell)[:2]
                     extent = (high-low) * multi.obs.dimensions(a) / np.diag(frame_cell)[:2]
-                    x, y = center * [scale,-scale] + offset
+                    x, y = center * scale + offset
                     dx, dy = extent * scale / 2
                     outline = draw.ellipse if a["shape"] == "circle" else draw.rectangle
                     outline((x-dx,y-dy,x+dx,y+dy), outline=text_color, width=max(2, size//600))
             if number in (1,3) and meta.get("spec", {}).get("stack"):
-                depth = 0.
-                for layer in meta["spec"]["stack"]["layers"][:-1]:
-                    depth += layer["nm"]
-                    y = offset[1] - scale*depth
+                for depth in numerics.interface_depths_nm(meta):
+                    y = offset[1] + scale*depth
                     draw.line([(offset[0], y), (offset[0]+high[0]*scale, y)], fill=text_color, width=max(1,size//800))
             if schematic_view:
                 def inset_label(text, bounds, *, left=False):
@@ -1276,6 +1276,25 @@ def static_specimen_png(meta, colors, repeat_colors, *, background="#000000", tr
     return output.getvalue()
 
 
+class SectionedReport(ui.column):
+    """Keep report values as plain text, including names from loaded projects."""
+
+    def set_sections(self, sections):
+        entries = [(title, "\n".join(lines)) for title, lines in sections.items() if lines]
+        if entries == getattr(self, "_entries", None):
+            return
+        self._entries = entries
+        self.clear()
+        with self:
+            for title, text in entries:
+                ui.label(title).classes("text-base font-semibold mt-2")
+                ui.label(text).classes("saed-status w-full text-sm")
+
+    @property
+    def text(self):
+        return "\n".join(label.text for label in self)
+
+
 class DynamicalWorkspace:
     def __init__(self, simulator, make_source, preview_colors=None, sector_colors=None, sector_script=""):
         self.simulator = simulator
@@ -1285,7 +1304,9 @@ class DynamicalWorkspace:
         self.sector_script = sector_script
         self.values = asdict(backend.SimulationSpec())
         self.values["source"] = make_source(simulator.library.get("FCC"))
+        self.control_parent = None
         self.result = None
+        self.result_message = ""
         self.job = None
         self.job_spec = None
         self.frame = 0
@@ -1330,6 +1351,38 @@ class DynamicalWorkspace:
         .saed-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; width:100%; }
         .saed-fields > * { min-width:0; }
         .saed-full { grid-column:1/-1; }
+        .saed-stack-layout.nicegui-column { display:grid; grid-template-columns:minmax(370px,1fr) minmax(0,2fr);
+          grid-template-rows:minmax(0,1fr); align-items:stretch; flex:1 1 0; min-height:0; gap:16px; }
+        .saed-stack-pane { min-width:0; min-height:0; overflow:auto; overscroll-behavior:contain;
+          padding:2px 8px 4px 2px; scrollbar-gutter:stable; }
+        .saed-stack-pane > * { flex-shrink:0; }
+        .saed-layer .q-item { padding:6px 0; align-items:center; gap:6px; }
+        .saed-layer .q-item__section--side { padding-left:0; }
+        .saed-layer-swatch { flex:none; width:17px; height:17px; border-radius:50%; border:1px solid #8887; }
+        .saed-layer .nicegui-expansion-content { display:grid; gap:8px; padding:4px 0 14px; }
+        .saed-layer .q-field, .saed-interface-settings .q-field { min-width:0; }
+        @media(max-width:440px) {
+          .saed-layer .grid-cols-3 .q-field__control { padding-inline:5px; }
+          .saed-layer .grid-cols-3 .q-field__label { font-size:13px; }
+        }
+        .saed-interface-grid { position:relative; display:grid; width:100%;
+          grid-template-columns:55% 45%; grid-template-rows:55% 45%; height:clamp(650px,95dvh - 136px,1480px); }
+        .saed-interface-plot { position:absolute; inset:0; width:100%; height:100%; }
+        .saed-interface-settings { grid-area:2/2; position:relative; align-self:center; justify-self:center;
+          min-width:0; max-width:400px; }
+        .saed-shift-buttons .q-btn { width:20%; max-width:64px; aspect-ratio:1; border-radius:8px; font-size:17px; }
+        .saed-shift-values { grid-template-columns:auto repeat(3,minmax(0,1fr)); text-align:center;
+          font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+        .saed-shift-values > :nth-child(4n+1):not(:first-child) { font-weight:600; display:flex;
+          align-items:center; gap:5px; }
+        .saed-shift-values > :nth-child(4n+1):not(:first-child)::before { content:""; background:var(--layer-color);
+          width:10px; height:10px; border-radius:50%; border:1px solid #8887; }
+        .saed-interface-grid.narrow, .saed-interface-grid.no-preview { display:block; height:auto; }
+        .saed-interface-grid.narrow:not(.no-preview) .saed-interface-plot { position:relative; height:1100px; }
+        @media(max-width:1050px) {
+          .saed-stack-layout.nicegui-column { display:flex; }
+          .saed-stack-pane { flex:none; width:100%; overflow:visible; padding-right:2px; }
+        }
         .saed-results { min-width:0; width:100%; }
         .saed-results .q-tab-panels { background:transparent; width:100%; }
         .saed-results .q-tab-panel { padding:12px 0; min-width:0; }
@@ -1369,6 +1422,14 @@ class DynamicalWorkspace:
                 ui.code('python -m pip install -e ".[abtem]"', language="bash")
             with ui.element("div").classes("saed-layout"):
                 self.controls = ui.column().classes("saed-controls w-full gap-1")
+                # Replacing all expansion panels briefly empties the scroll container.
+                # Keep its offset locally across the Vue patch, without a server round trip.
+                self.controls.on("vnodeBeforeUpdate", js_handler="""({el}) => {
+                    const first = el.firstElementChild, top = el.scrollTop;
+                    if (top) Vue.nextTick(() => {
+                        if (el.firstElementChild !== first) el.scrollTop = top;
+                    });
+                }""")
                 self.build_controls()
                 with ui.column().classes("saed-results gap-2"):
                     with ui.row().classes("w-full items-center gap-2"):
@@ -1410,9 +1471,9 @@ class DynamicalWorkspace:
                             with ui.row().classes("w-full items-center gap-2"):
                                 self.view_buttons = []
                                 for key, label, icon, tip in (
-                                    ("beam", "Beam view", "filter_center_focus", "Look along the beam axis; detector x is right and y is up. Fit specimen to view."),
-                                    ("side", "Side view", "view_sidebar", "Look from simulation +x, with specimen thickness along vertical z. Fit specimen to view."),
-                                    ("oblique", "Oblique view", "view_in_ar", "Restore the fitted three-dimensional view."),
+                                    ("beam", "Beam view", "filter_center_focus", "Look from the entrance along +Z, with +X right and +Y down."),
+                                    ("side", "Side view", "view_sidebar", "Look along +X, with +Y right and +Z down."),
+                                    ("oblique", "Oblique view", "view_in_ar", "Fit the specimen with its entrance on top and +Z down."),
                                 ):
                                     button = ui.button(label, icon=icon, on_click=lambda _, v=key: self.set_specimen_view(v)).props("outline dense").tooltip(tip)
                                     button.disable()
@@ -1440,7 +1501,7 @@ class DynamicalWorkspace:
                             self.specimen_slider.set_visibility(False)
                             self.specimen_frame_label = ui.label("").classes("text-sm")
                             with ui.expansion("Prepared cell", icon="straighten").classes("w-full") as self.cell_details:
-                                self.cell_info = ui.label("").classes("text-sm whitespace-pre-wrap break-words")
+                                self.cell_info = SectionedReport().classes("w-full gap-1 pb-3")
                             self.cell_details.set_visibility(False)
                         with ui.tab_panel("diffraction"):
                             with ui.row().classes("w-full items-center gap-3"):
@@ -1495,7 +1556,13 @@ class DynamicalWorkspace:
                             self.contrast_note = ui.label("").classes("text-sm text-warning")
                             self.frame_slider = ui.slider(min=0, max=1, step=1, value=0, on_change=self.change_frame).props('aria-label="Diffraction frame"').classes("saed-series-slider")
                             self.frame_slider.set_visibility(False)
-                            self.frame_label = ui.label("").classes("text-sm saed-frame-summary")
+                            with ui.expansion("Result summary", icon="summarize", value=True).classes("w-full") as self.result_summary:
+                                self.previous_result_notice = ui.label(
+                                    "New specimen prepared. The displayed results are from the previous calculation."
+                                ).classes("text-primary text-sm font-semibold w-full").props('role="status"')
+                                self.previous_result_notice.set_visibility(False)
+                                self.frame_label = SectionedReport().classes("w-full gap-1 pb-3")
+                            self.result_summary.set_visibility(False)
                         with ui.tab_panel("potential"):
                             self.potential_label = ui.label("No potential projection").classes("text-sm")
                             self.potential = ui.plotly(self.plot_data(self.empty_figure())).classes("saed-plot")
@@ -1512,11 +1579,17 @@ class DynamicalWorkspace:
                             ''')
                             self.table_note = ui.label("").classes("text-sm")
                     with ui.expansion("Job log", icon="terminal").classes("w-full") as self.job_log:
-                        self.job_message = ui.label("").classes("saed-status w-full")
-                        self.search_diagnosis = ui.label("").classes("text-sm whitespace-pre-wrap w-full")
-                        self.search_diagnosis.set_visibility(False)
+                        with ui.column().classes("w-full gap-1 pb-3"):
+                            with ui.column().classes("w-full gap-1") as self.job_status:
+                                ui.label("Status").classes("text-base font-semibold mt-2")
+                                self.job_message = ui.label("No job yet.").classes("saed-status text-sm w-full")
+                            self.job_info = SectionedReport().classes("w-full gap-1")
+                            self.search_heading = ui.label("Square-pixel search").classes("text-base font-semibold mt-2")
+                            self.search_diagnosis = ui.label("").classes("saed-status text-sm w-full")
+                            self.show_search_diagnosis({})
                         with ui.expansion("Technical details", icon="code").classes("w-full") as self.log_details:
                             self.log_text = ui.textarea(value="").props("readonly outlined rows=10").classes("w-full")
+                        self.log_details.set_visibility(False)
             self.build_dialogs()
         if not self.available:
             self.prepare_button.disable()
@@ -1533,20 +1606,28 @@ class DynamicalWorkspace:
             with self.section("Specimen & beam", "science", True):
                 with ui.element("div").classes("saed-fields"):
                     stack = self.values.get("stack")
-                    ui.button("Edit vertical stack" if stack else "Vertical stack", icon="layers",
-                              on_click=lambda: multi.stack_dialog(self)).props("outline dense").classes("saed-full")
+                    control = self.values.get("control")
+                    if control:
+                        ui.label(f"Matched control: L{control['layer']} / {self.values['source']['name']}").classes(
+                            "saed-full saed-status font-semibold")
+                        ui.button("Back to stack" if self.control_parent else "Single phase", icon="undo",
+                                  on_click=self.leave_control).props("outline dense").classes("saed-full")
+                    else:
+                        ui.button("Edit vertical stack" if stack else "Vertical stack", icon="layers",
+                                  on_click=lambda: multi.stack_dialog(self)).props("outline dense").classes("saed-full")
                     if stack:
-                        for i, g in enumerate(stack["grains"]):
-                            ui.label(f"G{i+1}: {g['label']}").classes("text-sm saed-full")
-                        ui.label(" / ".join(f"G{l['grain']+1}: {l['nm']:g} nm" for l in stack["layers"])).classes("text-xs saed-full")
+                        for i, layer in enumerate(stack["layers"]):
+                            g = stack["grains"][layer["grain"]]
+                            ui.label(f"L{i+1}: {g['source']['name']} / {layer['nm']:g} nm").classes("text-sm saed-full")
                         ui.button("Single phase", icon="undo", on_click=self.single_phase).props("flat dense").classes("saed-full")
                     name = self.values["source"]["name"]
                     self.crystal_select = ui.select(self.crystal_options(), value=name, label="Crystal", on_change=self.change_crystal).props("dense outlined").classes("saed-full")
-                    self.crystal_select.set_visibility(not stack)
-                    ui.button("Load crystal", icon="upload_file", on_click=lambda: self.cif_dialog.open()).props("outline dense").classes("saed-full").tooltip(
-                        "Load a CIF into the library for Add grain." if stack else "Load a CIF into the shared crystal library and select it for this experiment.")
-                    self.select("method", "Method", {"bloch": "Bloch waves", "multislice": "Multislice"}, full=True, rebuild=True).set_enabled(not stack)
-                    if not stack:
+                    self.crystal_select.set_visibility(not stack and not control)
+                    if not control:
+                        ui.button("Load crystal", icon="upload_file", on_click=lambda: self.cif_dialog.open()).props("outline dense").classes("saed-full").tooltip(
+                            "Load a CIF into the library for Add layer." if stack else "Load a CIF into the shared crystal library and select it for this experiment.")
+                    self.select("method", "Method", {"bloch": "Bloch waves", "multislice": "Multislice"}, full=True, rebuild=True).set_enabled(not stack and not control)
+                    if not stack and not control:
                         self.text("zone", "Zone [u,v,w]", "Three direct-lattice indices, separated by commas. This direction is aligned with the incident beam.")
                         self.text("horizontal", "Horizontal [u,v,w]", "Optional projected lattice direction along detector x. Leave blank for an automatic orientation.")
                         self.number("roll_deg", "Roll", -3600, 3600, "deg")
@@ -1555,9 +1636,12 @@ class DynamicalWorkspace:
                     self.select("parametrization", "Potential", {"lobato": "Lobato", "kirkland": "Kirkland"})
             with self.section("Experiment", "timeline"):
                 with ui.element("div").classes("saed-fields"):
-                    self.select("experiment", "Experiment", {"single": "Single pattern", "thickness": "Thickness series", "rotation": "Rotation series", "precession": "Precession average"}, full=True, rebuild=True).set_enabled(not stack)
+                    self.select("experiment", "Experiment", {"single": "Single pattern", "thickness": "Thickness series", "rotation": "Rotation series", "precession": "Precession average"}, full=True, rebuild=True).set_enabled(not stack and not control)
                     experiment = self.values["experiment"]
-                    if experiment in {"thickness", "rotation"}:
+                    if control:
+                        ui.label(f"Layer thickness: {self.values['series_start']:.8g} nm\n"
+                                 f"Full thickness: {self.values['series_stop']:.8g} nm").classes("saed-full saed-status")
+                    elif experiment in {"thickness", "rotation"}:
                         unit = "nm" if experiment == "thickness" else "deg"
                         self.number("series_start", "Start", 0 if experiment == "thickness" else -180, 1000 if experiment == "thickness" else 180, unit)
                         self.number("series_stop", "Stop", 0 if experiment == "thickness" else -180, 1000 if experiment == "thickness" else 180, unit)
@@ -1569,13 +1653,28 @@ class DynamicalWorkspace:
                         self.number("precession_steps", "Azimuth samples", 3, 180, integer=True)
             with self.section("Calculation", "tune"):
                 with ui.element("div").classes("saed-fields"):
-                    if self.values["method"] == "bloch":
+                    if control:
+                        ui.label(f"Matched grid [Nx, Ny]: {control['grid']}\n"
+                                 f"Repeat X/Y: {control['repeats']}\n"
+                                 f"{numerics.MODES[self.values['slice_mode']]}: {self.values['slice_angstrom']:g} Å").classes("saed-full saed-status")
+                        self.select("propagator", "Multislice propagator", {"exact": "Exact", "fresnel": "Fresnel"}, full=True)
+                        self.number("max_angle_mrad", "Detector semi-angle", 1, 250, "mrad")
+                        self.select("projection", "Projection", {"finite": "Finite", "infinite": "Infinite"})
+                    elif self.values["method"] == "bloch":
+                        self.select("bloch_equation", "Bloch-wave equation",
+                                    {"exact": "Exact", "conventional": "Conventional"}, full=True)
                         self.number("g_max_inv_nm", "Beam cutoff |g|", 1, 100, "1/nm", tip="Maximum reciprocal vector magnitude. The structure-factor cutoff is twice this value to retain beam-to-beam coupling.")
                         self.number("sg_max_inv_nm", "Excitation cutoff", .001, 10, "1/nm", step=.001, tip="Maximum excitation error for beams included in the coupled Bloch-wave calculation.")
                         self.select("centering", "Centering", {k: k for k in ("P", "auto", "F", "I", "A", "B", "C")}, full=True)
                     else:
                         self.number("sampling_angstrom", "XY sampling", .02, 1, "\u00c5")
-                        self.number("slice_angstrom", "Slice thickness", .05, 10, "\u00c5")
+                        self.slice_input = self.number("slice_angstrom", "Max slice", .05, 10, "\u00c5",
+                            tip="Fixed slices adjust the physical thickness. Other modes preserve it.")
+                        self.select("grid_mode", "XY grid", {"commensurate": "Commensurate", "plain": "Plain"}, full=True)
+                        self.select("slice_mode", "Default slicing" if stack else "Slicing", numerics.MODES, full=True)
+                        self.depth_note = ui.label().classes("saed-full text-sm text-warning")
+                        self.show_resolved_depth()
+                        self.select("propagator", "Multislice propagator", {"exact": "Exact", "fresnel": "Fresnel"}, full=True)
                         plan = self.values.get("repeat_plan")
                         repeat_limit = backend.MAX_AUTO_REPEATS if plan else backend.MAX_MANUAL_REPEATS
                         self.number("repeat_x", "Repeat x", 1, repeat_limit, integer=True).set_enabled(not self.values["auto_square_pixels"] and not plan)
@@ -1606,7 +1705,7 @@ class DynamicalWorkspace:
                         self.number("max_transform_percent", "Affine tolerance", 0, backend.MAX_AFFINE_PERCENT, "%",
                                     tip="Maximum permitted affine adjustment, used only when Allow cell adjustment is checked. Large values can substantially change the crystal and its diffraction; 100% is a limit, not a recommended setting.")
                         self.check("allow_transform", "Allow cell adjustment", "Enable this only to permit extra affine strain/rotation within the tolerance. Prepare shows the resulting cells and adjustment.")
-            if self.values["method"] == "multislice" and experiment == "single":
+            if self.values["method"] == "multislice" and (experiment == "single" or control):
                 with self.section("Selected area & waves", "filter_center_focus"):
                     with ui.element("div").classes("saed-fields"):
                         count = len(self.values["apertures"])
@@ -1676,11 +1775,28 @@ class DynamicalWorkspace:
     def check(self, key, label, tip):
         return ui.checkbox(label, value=self.values[key], on_change=lambda e: self.set_value(key, e.value)).classes("saed-full").tooltip(tip)
 
+    def show_resolved_depth(self):
+        v = self.values
+        if v["method"] != "multislice" or v.get("control") or not hasattr(self, "depth_note"):
+            return
+        self.slice_input.set_label("Fixed slice" if v["slice_mode"] == "fixed" else "Max slice")
+        stop = v["series_stop"] if v["experiment"] == "thickness" else v["thickness_nm"]
+        layers = v["stack"]["layers"] if v.get("stack") else [dict(nm=stop)]
+        if not v["slice_angstrom"] or not stop:
+            self.depth_note.set_text("")
+            return
+        actual = sum(numerics.depth_for(l["nm"], l.get("slice", v["slice_angstrom"]),
+                                        l.get("mode", v["slice_mode"])) for l in layers) / 10
+        self.depth_note.set_text(f"Actual thickness: {actual:.8g} nm" if abs(actual-stop) > 1e-9 else "")
+        self.depth_note.set_visibility(bool(self.depth_note.text))
+
     def set_value(self, key, value, rebuild=False):
+        if value != self.values.get(key) and key not in {"workers", "memory_mb", "max_grid_points", "max_beams"}:
+            self.values["numerical_plan"] = None
         if (key == "method" and value != "multislice") or (key == "experiment" and value != "single"):
             self.values.update(apertures=[], padding="native", wave_storage="off")
         if self.values.get("stack") and key in {"auto_square_pixels", "sampling_angstrom", "max_repetitions",
-                                              "allow_transform", "max_transform_percent", "slice_angstrom"}:
+                                              "allow_transform", "max_transform_percent", "slice_angstrom", "slice_mode", "grid_mode"}:
             self.values["stack"].pop("plan", None)
         if (self.values.get("configuration_indices") is not None and value != self.values.get(key)
                 and key in {"method", "configurations", "auto_square_pixels", "thermal", "experiment",
@@ -1700,8 +1816,11 @@ class DynamicalWorkspace:
         self.mark_stale()
         if rebuild:
             self.build_controls()
+        elif key in {"slice_mode", "slice_angstrom", "thickness_nm", "series_stop"}:
+            self.show_resolved_depth()
 
     def unlock_repeats(self):
+        self.values["numerical_plan"] = None
         if self.values.get("stack"):
             self.values["stack"].pop("plan", None)
         self.values["repeat_plan"] = None
@@ -1727,16 +1846,29 @@ class DynamicalWorkspace:
         return backend.SimulationSpec.from_dict(data)
 
     def single_phase(self):
-        self.values.update(stack=None, repeat_plan=None, configuration_indices=None, repeat_x=3, repeat_y=3)
+        self.values.update(stack=None, repeat_plan=None, numerical_plan=None, configuration_indices=None, repeat_x=3, repeat_y=3)
         self.mark_stale()
         self.build_controls()
 
+    def leave_control(self):
+        if self.job or self.exporting:
+            return
+        if self.control_parent:
+            self.values = self.control_parent
+            self.control_parent = None
+            self.mark_stale()
+            self.build_controls()
+        else:
+            self.values.update(control=None, experiment="single")
+            self.single_phase()
+
     def change_crystal(self, event):
-        if self.values.get("stack"):
+        if self.values.get("stack") or self.values.get("control"):
             return
         if event.value not in self.simulator.library.definitions:
             return
         self.values["source"] = self.make_source(self.simulator.library.get(event.value))
+        self.values["numerical_plan"] = None
         if self.values.get("configuration_indices") is not None:
             self.values["configuration_indices"] = None
             self.build_controls()
@@ -1859,7 +1991,8 @@ class DynamicalWorkspace:
             if available[default]:
                 getattr(self, f"export_{default}").set_value(True)
         if not self.result and self.preview_meta:
-            self.export_name.set_value(self.safe_name(self.preview_meta["spec"]["source"]["name"]) + "_saed")
+            settings = self.preview_meta["spec"]
+            self.export_name.set_value(self.safe_name(settings["source"]["name"], settings.get("control")) + "_saed")
         self.export_background.set_value(self.specimen_background())
         self.update_export_controls()
         self.export_dialog.open()
@@ -1924,6 +2057,12 @@ Calculate dynamical electron diffraction using abTEM. Both methods include repea
 - **Multislice:** propagates a plane wave through a finite-thickness, laterally periodic slab. Frozen phonons and sampled chemical configurations are averaged as **intensities**, not amplitudes. Cell orthogonalization never silently applies an appreciable affine adjustment.
 - **Bloch waves:** couples reciprocal-lattice beams in a periodic crystal. Average site occupancies and Debye-Waller damping describe the coherent average potential; they do not include diffuse scattering.
 
+### Numerical controls (abTEM 1.1.0)
+- **Exact** is the default multislice propagator and Bloch-wave equation. For comparison with earlier multislice calculations use **Fresnel**, **Plain** XY grid and **Uniform** slices; for Bloch waves use **Conventional**. Recheck convergence for your specimen.
+- **Commensurate** adjusts the grid point count to better sample repeated atomic positions. A vertical stack uses one shared XY grid planned from all layers after cell matching and shifts. Grid selection does not deform the crystal. **Plain** uses the minimum point count for the requested XY spacing.
+- **Uniform** divides the thickness into equal slices at or below the limit. **Plane-aware** keeps the thickness and favors boundaries between planes of the undisturbed specimen. **Fixed slice thickness** rounds the layer thickness to the nearest whole number of slices, with at least one slice.
+- **Prepared cell** lists the actual sampling and exit depths. A thickness series uses the nearest available boundaries, merging repeated exits. Version 5 jobs lock these values and require matching abTEM, ASE, NumPy and SciPy versions.
+
 ### Thermal displacements and site occupancies
 - **Automatic occupancies:** multislice independently samples elements or vacancies at mixed/partially occupied sites before abTEM calculates each pattern. Fully occupied ordered structures with thermal displacements off run once. Bloch waves uses the occupancy-weighted periodic potential, without chemical sampling.
 - **Configurations:** the number of whole-specimen snapshots whose intensities are averaged. Thermal displacements use abTEM's built-in FrozenPhonons and the same configuration count, not an extra nested ensemble. Increase this count to check convergence.
@@ -1936,15 +2075,19 @@ Calculate dynamical electron diffraction using abTEM. Both methods include repea
 - Multislice uses unique periodic sites in x/y and a finite thickness cut in z, never the extra balls used to close the preview's boundary faces. Bloch unit cells are closed visually on all faces; multislice slabs are closed transversely, and along z only for an integer number of repeat cells.
 
 ### Vertical stacks and selected areas
-- **Multislice, Single pattern** propagates one wave through the layers from entrance to exit. A grain is a crystal with a rotation and a translation in specimen coordinates. Reusing it preserves a common lattice origin. A stack imported from a combo panel copies the applied orientations, not subsequent panel movements.
-- **Prepare** reports common lateral repeats, affine adjustments and interface contacts. Interfaces are unrelaxed. Check registry, thickness, allowed deformation and convergence before interpreting extra spots. A grain label marks a candidate reflection of the complete stack, not a separate phase intensity.
+- **Multislice, Single pattern** propagates one wave through the layers from entrance to exit. Each layer has a phase, orientation and translation in specimen coordinates. In **Vertical stack**, Beam and the last edited X or Y direction set the orientation. A stack sent from a combo panel copies the applied orientations, not subsequent panel movements.
+- In **Vertical stack**, **Matched control** extends one layer as a continuous crystal using the stack's deformation and lateral grid. One run measures the layer thickness and the total stack thickness. The first exit is inside the crystal, not a vacuum surface. Use **Back to stack** and **Edit vertical stack** to create the other controls.
+- **Prepare** reports common lateral repeats, affine adjustments and interface contacts. Interfaces are unrelaxed. Check registry, thickness, allowed deformation and convergence before interpreting extra spots. L1, L2, etc. count layers from entrance to exit. Each index marks a candidate reflection of the complete stack, not a separate phase intensity.
 - Each **Selected area** masks the exit wave before diffraction. Positions are relative to the specimen center. Taper is an inward cosine edge. Smaller apertures broaden peaks; padding only samples them more finely. The full-wave intensity ratio is measured before masking or cropping and cannot rule out periodic boundary artifacts.
-- **Save complex exit waves** requires local autosave or a batch job. Keep the project and all accompanying wave files to reprocess different areas or angles without propagation.
+- **Save complex exit waves** requires local autosave or a batch job. Saving is optional, even with a selected area. **Reprocess waves** uses the project and its unmasked wave files to change the selected areas, detector semi-angle or final FFT padding without repeating multislice propagation.
+
+- **Balanced** shares lateral mismatch. **Fixed reference** preserves the chosen layer. **No deformation** requires a match within numerical tolerance. The inspector shows one common repeat; red outlines mark short nearest contacts across the selected interface, accounting for lateral periodicity. No sites are removed.
 
 ### Specimen previews
 - Choose **Static 2D**, **Interactive 3D**, or **Skip preview** before atoms are sent to the browser. This choice is retained between Prepare, Run and series frames until a new project is opened or **Choose preview** changes it.
 - The four static projections show full-specimen beam/side views and prepared-repeat beam/side views. They preserve visible projected columns and display-only boundary copies without changing simulation atoms. Static PNG and series exports retain this four-view layout.
-- Above one million atoms/sites, the two full-specimen views become schematics: one repeating cell at the upper-left inside the slab outline. Inside the beam schematic, multipliers show the actual Repeat X beside the cell and Repeat Y below it; inside the side schematic, a dotted continuation leads to the actual thickness in nm. Text is white on dark backgrounds and black on light backgrounds. Schematic spacing is not to scale, keeping the representative cell readable. The two enlarged repeat-cell views stay unchanged. This avoids expanding a compact saved specimen just to display it; simulation memory is unchanged.
+- **Beam view** looks from the entrance along +Z, with +X right and +Y down. In **Side view** and **Oblique view**, +Z points down and the entrance is at the top.
+- Above one million atoms/sites, the two full-specimen views become schematics: one repeating cell at the upper-left inside the slab outline. Inside the beam schematic, multipliers show Repeat X beside the cell and Repeat Y below it. A double-headed arrow beside each side view marks its thickness in nm. Schematic spacing is not to scale. The two enlarged repeat-cell views stay unchanged. This avoids expanding a compact saved specimen just to display it; simulation memory is unchanged.
 - Static previews reduce browser/GPU and scene-building memory, not calculation or stored numerical-data memory. Very large calculations can still exceed RAM. A larger 3D specimen above one million sites asks for approval again if it exceeds the previously approved size.
 - View shortcuts and Cartesian rotation buttons change only the preview camera, not the simulated specimen orientation or diffraction results. Older results lacking a complete repeat cell need Prepare again for the four static views.
 
@@ -2082,6 +2225,7 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
             else:
                 spec, result = await asyncio.to_thread(backend.read_project, data, max_bytes=limit)
             self.values = asdict(spec)
+            self.control_parent = None
             self.specimen_preview_mode = None
             self.approved_preview_atoms = 0
             self.result = result
@@ -2091,7 +2235,7 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
             self.project_dialog.close()
             if result:
                 self.accept_result(*result, reset_view=True)
-                if asdict(spec) != asdict(backend.SimulationSpec.from_dict(result[0]["spec"])):
+                if asdict(spec) != asdict(backend.project_settings(result[0]["spec"])):
                     self.mark_stale()
             else:
                 self.clear_result()
@@ -2110,6 +2254,7 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
             with ui.row():
                 ui.button("Cancel", on_click=dialog.close).props("flat")
                 def reset():
+                    self.control_parent = None
                     self.values = asdict(backend.SimulationSpec(source=self.make_source(self.simulator.library.get("FCC"))))
                     self.build_controls()
                     self.clear_result()
@@ -2119,6 +2264,7 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
 
     def clear_result(self):
         self.result = None
+        self.result_message = ""
         self.pattern_expand.disable()
         self.pattern_dialog.close()
         self.clear_expanded_pattern()
@@ -2131,11 +2277,8 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
         self.configure_specimen_series(None)
         self.show_preview_button.set_visibility(False)
         self.clear_specimen_view()
-        self.job_message.set_text("")
-        self.show_search_diagnosis({})
+        self.reset_job_log("No job yet.")
         self.occupancy_note.set_text("")
-        self.log_text.set_value("")
-        self.diagnostics = ""
         for button in self.view_buttons:
             button.disable()
         self.cell_details.set_visibility(False)
@@ -2157,13 +2300,17 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
                                     "pixels": "Detector pixels"},
                                    value="pixels" if self.values["method"] == "multislice" else "indexed")
         self.frame_slider.set_visibility(False)
-        self.frame_label.set_text("")
+        self.frame_label.set_sections({})
+        self.previous_result_notice.set_visibility(False)
+        self.result_summary.set_value(True)
+        self.result_summary.set_visibility(False)
         self.table_note.set_text("")
 
     def start(self, prepare_only=False):
         try:
             if self.job or self.exporting:
                 return
+            self.reset_job_log("Preparing specimen..." if prepare_only else "Calculation running...")
             self.job_spec = self.spec()
             if self.job_spec.wave_storage != "off" and not prepare_only:
                 if not self.local_autosave_allowed():
@@ -2181,10 +2328,6 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
             self.progress.set_value(0)
             self.warnings.set_text("")
             self.occupancy_note.set_text("")
-            self.job_message.set_text("Preparing specimen..." if prepare_only else "Calculation running...")
-            self.show_search_diagnosis({})
-            self.log_text.set_value("")
-            self.log_details.set_value(False)
         except Exception as exc:
             self.show_job_error(str(exc))
 
@@ -2192,6 +2335,7 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
         if self.autosave_status.text == "Autosave pending":
             self.autosave_status.set_text("Calculation failed; no result was autosaved.")
         self.status.set_text(message)
+        self.job_status.set_visibility(True)
         self.job_message.set_text(message)
         self.job_log.set_value(True)
         ui.notify(message.split("\n", 1)[0], type="negative")
@@ -2211,22 +2355,20 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
                 return
             self.diagnostics = job.diagnostics()
             self.log_text.set_value(self.diagnostics or "No warnings from the calculation worker.")
+            self.log_details.set_visibility(True)
             if status["state"] == "error":
                 self.show_job_error(status["stage"])
             else:
                 self.handle_autosave_result(job, status)
                 meta, arrays = job.result()
-                self.show_search_diagnosis(meta)
                 if meta["prepared_only"]:
                     self.configure_specimen_series(None)
                     self.render_specimen(meta)
                     self.tabs.set_value("specimen")
                     self.status.set_text("Specimen prepared")
+                    self.show_job_report(meta)
                 else:
                     self.accept_result(meta, arrays)
-                self.warnings.set_text("\n".join(meta.get("warnings", [])))
-                self.job_message.set_text(("Specimen prepared successfully." if meta["prepared_only"] else "Calculation completed successfully.")
-                                          + " " + meta.get("occupancy_summary", ""))
             self.finish_job()
         except Exception as exc:
             self.show_job_error(f"Unable to read job result: {exc}")
@@ -2242,14 +2384,42 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
         self.cancel_button.disable()
         self.update_autosave_controls()
 
+    def reset_job_log(self, message=""):
+        self.job_status.set_visibility(bool(message))
+        self.job_message.set_text(message)
+        self.job_info.set_sections({})
+        self.show_search_diagnosis({})
+        self.diagnostics = ""
+        self.log_text.set_value("")
+        self.log_details.set_value(False)
+        self.log_details.set_visibility(False)
+
+    def show_job_report(self, meta):
+        self.job_status.set_visibility(False)
+        self.job_message.set_text("")
+        self.previous_result_notice.set_visibility(bool(meta.get("prepared_only") and self.result))
+        sections = {}
+        warnings = "\n".join(meta.get("warnings", [])).replace(
+            "candidate grain reflections", "candidate layer reflections").replace("grain shifts", "layer shifts")
+        self.warnings.set_text(warnings)
+        if warnings:
+            sections["Warnings"] = [warnings]
+        versions = meta.get("versions", {})
+        sections["Software versions"] = [f"{label}: {versions[key]}" for key, label in
+            (("abtem", "abTEM"), ("ase", "ASE"), ("numpy", "NumPy"), ("scipy", "SciPy")) if key in versions]
+        self.job_info.set_sections(sections)
+        self.show_search_diagnosis(meta)
+
     def show_search_diagnosis(self, meta):
         text = "\n\n".join(meta.get("search_diagnostics", []))
+        self.search_heading.set_visibility(bool(text))
         self.search_diagnosis.set_text(text)
         self.search_diagnosis.set_visibility(bool(text))
 
     def cancel(self):
         self.finish_job()
         self.status.set_text("Cancelled; previous result retained")
+        self.job_message.set_text(self.status.text)
         if self.autosave_status.text == "Autosave pending":
             self.autosave_status.set_text("Cancelled; no autosave was requested after cancellation.")
 
@@ -2300,7 +2470,7 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
             ui.notify("Folder picker unavailable. Enter the path in Autosave folder.", type="warning")
 
     def autosave_destination(self):
-        name = (f"{self.safe_name(self.job_spec.source['name'])}_saed_"
+        name = (f"{self.safe_name(self.job_spec.source['name'], self.job_spec.control)}_saed_"
                 f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{uuid4().hex[:8]}.saed.zip")
         if not self.local_autosave_allowed():
             return name, None
@@ -2772,9 +2942,7 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
                         self.scene.atom_sectors[atom.id] = sectors
             bits = list(product((0, 1), repeat=3))
             if meta["spec"].get("stack"):
-                z = 0.
-                for layer in meta["spec"]["stack"]["layers"][:-1]:
-                    z += layer["nm"]
+                for z in numerics.interface_depths_nm(meta):
                     corners = np.array([[x*cell[0,0],y*cell[1,1],z] for x,y in ((0,0),(1,0),(1,1),(0,1))])
                     ring = (corners-center)*scale
                     for start, end in zip(ring, np.roll(ring, 1, axis=0)):
@@ -2842,28 +3010,55 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
 
     def render_cell_details(self, meta, details, cell):
         stack = meta["spec"].get("stack")
+        layers = backend.layer_labels(stack)
+        sections = {}
+        summary = self.calculation_sections(meta, details=details)
+        if meta.get("prepared_only"):
+            sections["Status"] = ["Specimen prepared successfully."]
+            sections["Calculation"] = summary["Calculation"]
         cells = [("Original crystallographic cell", np.asarray(meta["spec"]["source"]["cell_angstrom"]) / 10)]
         if stack:
-            cells = [(f"G{i+1}: {g['label']} (original)", np.asarray(g["source"]["cell_angstrom"]) / 10)
-                     for i, g in enumerate(stack["grains"])]
+            references = dict.fromkeys(layer["grain"] for layer in stack["layers"])
+            cells = [(f"{layers[i]}: {stack['grains'][i]['source']['name']} (original)",
+                      np.asarray(stack["grains"][i]["source"]["cell_angstrom"]) / 10) for i in references]
         for key, label in (("oriented_cell_nm", "Beam-oriented reference cell"),
                            ("orthogonal_cell_nm", "Orthogonal repeat cell (before slab repeats/cut)")):
             if stack:
-                label = "G1 beam-oriented reference cell" if key == "oriented_cell_nm" else "Common lateral repeat (all layers)"
+                label = f"{layers[0]} beam-oriented reference cell" if key == "oriented_cell_nm" else "Common lateral repeat (all layers)"
             if key in details:
                 cells.append((label, np.asarray(details[key])))
         cells.append(("Displayed simulation cell", cell))
-        lines = []
+        lines = sections["Cell geometry"] = []
         for label, matrix in cells:
             lengths = np.linalg.norm(matrix, axis=1)
             angles = [f"{np.rad2deg(np.arccos(np.clip(np.dot(matrix[i], matrix[j]) / (lengths[i] * lengths[j]), -1, 1))):.6g}"
                       if lengths[i] * lengths[j] > 0 else "n/a" for i, j in ((1, 2), (0, 2), (0, 1))]
             lines.append(f"{label}:\n  a, b, c = {', '.join(f'{v:.6g}' for v in lengths)} nm"
                          f"; alpha, beta, gamma = {', '.join(angles)} deg")
+        lines = sections["Cell matching and deformation"] = []
         if "affine_matrix" in details:
             matrix, change = displayed_affine(details["affine_matrix"], details["affine_adjustment_percent"])
             lines.append(f"Affine adjustment (max |A - I|): {change:.6g}%")
             lines.append("A =\n" + "\n".join("  " + ", ".join(f"{v:.13g}" for v in row) for row in matrix))
+        if stack and "stack_plan" in details:
+            for i in references:
+                mult = details["stack_plan"]["multiples"][i]
+                adj = details["grain_adjustments"][i]
+                lines.append(f"{layers[i]}: common-cell repeats {mult}; max affine adjustment {adj:.6g}%")
+                if "deformation" in details:
+                    d = details["deformation"][i]
+                    lines.append(f"  Orthogonalization {d['orthogonal']:.5g}%; X/Y match "
+                                 f"{d['lateral'][0]:+.5g}% / {d['lateral'][1]:+.5g}%; "
+                                 f"rotation {d['rotation']:.5g} deg; max off-diagonal stretch {d['shear']:.5g}%")
+        lines = sections["Sampling and limits"] = summary["Sampling and limits"]
+        if "numerics" in details:
+            plan = details["numerics"]
+            sx, sy = plan["sampling"]
+            lines.append(f"XY sampling: {sx:.6g} x {sy:.6g} \u00c5; "
+                         f"{meta['spec']['grid_mode']}, {meta['spec']['propagator']} propagation")
+        if "working_memory_estimate_mb" in details:
+            lines.append(f"Estimated workspace: {details['working_memory_estimate_mb']:.1f} MiB")
+        lines = sections["Detector"] = []
         if "square_pixel_search" in details:
             search = details["square_pixel_search"]
             rx, ry = details["repeat_xy"]
@@ -2872,29 +3067,41 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
             lines.append(f"Auto square-pixel search: Repeat X = {rx}, Repeat Y = {ry}\n"
                          f"  Estimated detector image at selected semi-angle {meta['spec']['max_angle_mrad']:g} mrad: "
                          f"{nx} x {ny} ({nx * ny:,} pixels total); target: {search['target']} x {search['target']}\n"
-                         f"  Reciprocal steps: {dx:.6g}, {dy:.6g} 1/nm; pixel aspect ratio: {search['pixel_aspect_ratio']:.6g}\n"
-                         f"  Real-space FFT simulation grid: {details['grid']}; estimated workspace: {details['working_memory_estimate_mb']:g} MB")
+                         f"  Reciprocal steps: {dx:.6g}, {dy:.6g} 1/nm; pixel aspect ratio: {search['pixel_aspect_ratio']:.6g}")
             if not search["target_reached"]:
                 lines.append("  Target not reached within 5% in both dimensions. Integer-cell tiling balances square pixels "
                              "and target dimensions under the resource limits; a shortfall need not mean a memory shortage. "
                              + ("Please see Job log for detailed diagnosis. " if search.get("diagnosis") else "") +
                              "No detector upscaling is applied.")
-        if "stack_plan" in details:
-            for i, (mult, adj) in enumerate(zip(details["stack_plan"]["multiples"], details["grain_adjustments"])):
-                lines.append(f"G{i+1}: common-cell repeats {mult}; max affine adjustment {adj:.6g}%")
-            for i, layer in enumerate(stack["layers"]):
-                count, step = layer_slices(layer, meta["spec"]["slice_angstrom"])
-                lines.append(f"Layer {i+1}: G{layer['grain']+1}, {layer['nm']:g} nm, {count} slices of {step:.6g} \u00c5")
+        if "detector_grid_estimate" in details and ("square_pixel_search" not in details
+                or details["detector_grid_estimate"] != details["square_pixel_search"]["detector_grid"]):
+            nx, ny = details["detector_grid_estimate"]
+            lines.append(f"Estimated detector image at {meta['spec']['max_angle_mrad']:g} mrad: {nx} x {ny} pixels")
+        for i, (x, y) in enumerate(details.get("aperture_margins_nm", [])):
+            lines.append(f"Area {i+1}: nearest X/Y edges {x:.4g}, {y:.4g} nm")
+        lines = sections["Thickness and slicing"] = []
+        if "numerics" in details:
+            control = meta["spec"].get("control")
+            for i, layer in enumerate(details["layer_reports"]):
+                label = f"Matched control L{control['layer']}" if control else f"Layer {i+1}"
+                lines.append(f"{label}: {numerics.MODES[layer['mode']]}, requested {layer['requested_nm']:.7g} nm, "
+                             f"actual {layer['actual_nm']:.7g} nm; {layer['count']} slices "
+                             f"({layer['minimum']:.6g} to {layer['maximum']:.6g} \u00c5)")
+            lines.append("Measurement depths (nm): " + ", ".join(f"{z/10:.7g}" for z in plan["depths"]))
+        if "preview_thickness_nm" in meta and meta["method"] == "bloch":
+            lines.append(f"Bloch propagation thickness: {meta['preview_thickness_nm']:.6g} nm; the periodic reference cell is unchanged.")
+        if stack and "stack_plan" in details:
+            if "numerics" not in details:
+                for i, layer in enumerate(stack["layers"]):
+                    count, step = layer_slices(layer, meta["spec"]["slice_angstrom"])
+                    lines.append(f"Layer {i+1}: {layer['nm']:g} nm, {count} slices of {step:.6g} \u00c5")
+            lines.append(f"Total slices: {details['slices']}")
+            lines = sections["Interfaces and boundaries"] = []
             for i, gap in enumerate(details["interface_distances"]):
-                lines.append(f"Interface {i+1}: shortest contact " + (f"{gap:.4g} \u00c5" if gap is not None else ">3 \u00c5"))
-            lines.append(f"{details['slices']} slices. Boundary convergence: not tested.")
-        if "fft_grid" in details:
-            lines.append(f"Propagation grid {details['grid']}; final FFT {details['fft_grid']}; detector {details['detector_grid_estimate']}")
-            lines.append(f"Exit-wave files: {details['wave_bytes']/1e6:.2f} MB; estimated workspace {details['working_memory_estimate_mb']:.1f} MiB")
-            for i, (x, y) in enumerate(details["aperture_margins_nm"]):
-                lines.append(f"Area {i+1}: nearest X/Y edges {x:.4g}, {y:.4g} nm")
-        if meta.get("exit_intensity"):
-            lines.append(f"Full exit / incident intensity: {np.mean(meta['exit_intensity']):.7g} (mean before observation)")
+                lines.append(f"L{i+1} / L{i+2}: shortest contact " + (f"{gap:.4g} \u00c5" if gap is not None else ">3 \u00c5"))
+            lines.append("Boundary convergence: not tested.")
+        sections["Beam and exit waves"] = summary["Beam and exit waves"]
+        lines = sections["Atoms and occupancy"] = []
         counts = meta["preview"].get("element_counts", {})
         if "atom_count_upper_bound" in meta["preview"]:
             lines.append(f"Specimen atoms/sites: at most {meta['preview']['atom_count_upper_bound']:,} "
@@ -2906,16 +3113,12 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
         if meta.get("configuration_atom_counts"):
             counts = [n for orientation in meta["configuration_atom_counts"] for n in orientation]
             lines.append(f"Actual atoms per sampled full slab: {min(counts)} to {max(counts)}; mean {np.mean(counts):.6g}")
-        if meta.get("occupancy_summary"):
-            lines.append(meta["occupancy_summary"])
-        if "preview_thickness_nm" in meta and meta["method"] == "bloch":
-            lines.append(f"Bloch propagation thickness: {meta['preview_thickness_nm']:.6g} nm; the periodic reference cell is unchanged.")
-        self.cell_info.set_text("\n".join(lines))
+        lines.extend(summary.get("Occupancy and configurations", []))
+        self.cell_info.set_sections(sections)
         self.cell_details.set_visibility(True)
 
     def accept_result(self, meta, arrays, *, reset_view=False):
         backend.validate_result(meta, arrays)
-        self.show_search_diagnosis(meta)
         same_method = self.result is not None and self.result[0]["spec"]["method"] == meta["spec"]["method"]
         previous_mode = (self.view_mode.value if not reset_view and
                          (same_method or self.result is None and self.view_mode.value == "monochrome") else None)
@@ -2940,17 +3143,25 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
                  **({"pixels": "Detector pixels"} if "pixels_0" in arrays else {})}
         self.view_mode.set_options(modes, value=previous_mode if previous_mode in modes else
                                    ("pixels" if "pixels_0" in arrays else "indexed"))
-        options = {str(i): reflection_name(arrays, i) for i in range(len(arrays["hkl"]))}
+        layers = backend.layer_labels(meta["spec"].get("stack"))
+        options = {str(i): reflection_name(arrays, i, layers) for i in range(len(arrays["hkl"]))}
         order = np.argsort(arrays["intensities"].max(0))[::-1]
         initial = [str(i) for i in order if np.any(arrays["hkl"][i])][:3]
         self.reflections.set_options(options, value=initial)
-        self.export_name.set_value(self.safe_name(meta["spec"]["source"]["name"]) + "_saed")
+        self.export_name.set_value(self.safe_name(meta["spec"]["source"]["name"], meta["spec"].get("control")) + "_saed")
         self.export_button.enable()
         badge = f"{meta['method'].capitalize()} | {len(meta['frames'])} frame(s)"
         ensemble = meta.get("configuration_ensemble", {})
         if ensemble and not ensemble.get("complete", True):
             badge += f" | Partial: {ensemble['completed']}/{ensemble['requested']} configurations"
         self.result_badge.set_text(badge)
+        self.result_message = "Result loaded." if reset_view else "Calculation completed successfully."
+        if meta.get("reprocessed"):
+            self.result_message = "Result from reprocessed exit waves."
+        if reset_view:
+            self.reset_job_log()
+        self.show_job_report(meta)
+        self.result_summary.set_value(True)
         self.status.set_text(f"Complete in {meta.get('elapsed_seconds',0):g} s")
         self.refreshing = False
         self.render_result()
@@ -3059,9 +3270,8 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
         self.frame = min(max(0, int(event.value)), len(meta["frames"])-1)
         self.frame_slider.set_value(self.frame)
         self.render_result()
-        if meta.get("specimen_frames"):
-            if self.specimen_series_meta is not meta:
-                self.configure_specimen_series(meta)
+        # A later Prepare detaches the old result's slider from the new specimen.
+        if self.specimen_series_meta is meta:
             self.specimen_index = next(i for i, f in enumerate(meta["specimen_frames"]) if f["result_frame"] == self.frame)
             self.specimen_slider.set_value(self.specimen_index)
             return self.show_specimen_frame()
@@ -3202,6 +3412,83 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
         options["config"].update(displayModeBar=False, doubleClick=False)
         self.histogram.update_figure(options)
 
+    @staticmethod
+    def calculation_sections(meta, arrays=None, i=None, *, details=None):
+        settings = meta["spec"]
+        if details is None:
+            details = meta.get("preflight", {})
+        run = [f"Method: {settings['method'].capitalize()}"]
+        if settings.get("control"):
+            run.append(f"Matched control: L{settings['control']['layer']} / {settings['source']['name']}")
+        sections = {"Calculation": run}
+        if i is not None:
+            frame = meta["frames"][i]
+            run.extend([f"Thickness: {frame['thickness_nm']:.6g} nm",
+                        f"Rotation: {frame['angle_deg']:.6g} deg"])
+            # Rotations can use different propagation grids; preflight describes the last one.
+            if settings.get("experiment") == "rotation":
+                if meta.get("specimen_frames"):
+                    geometry = meta["specimen_frames"][i]["geometry"]
+                    details = meta["specimen_geometries"][geometry]["preflight"]
+                elif i != len(meta["frames"]) - 1:
+                    details = {}  # Older results lack per-orientation grids.
+        if "elapsed_seconds" in meta:
+            run.append(f"Elapsed time: {meta['elapsed_seconds']:g} s")
+        if i is not None:
+            if settings["method"] == "multislice":
+                run.append(f"Area: {frame.get('area', 'Full field')}")
+            run.append(f"Frame {i+1}/{len(meta['frames'])}")
+        if arrays is not None and f"pixels_{i}" in arrays:
+            nx, ny = arrays[f"pixels_{i}"].shape
+            detector = sections["Detector"] = [
+                f"Detector image at {settings['max_angle_mrad']:g} mrad: {nx} x {ny} ({nx * ny:,} pixels total)"]
+            ranges = sections["Reciprocal-space coverage"] = []
+            for axis in ("x", "y"):
+                coordinates = arrays[f"q{axis}_{i}"]
+                step = f"{abs(float(coordinates[1] - coordinates[0])):.3f} 1/nm" if len(coordinates) > 1 else "n/a"
+                detector.append(f"Pixel size dK{axis}: {step}")
+                bounds = detector_axis_range(coordinates)
+                span = f"{bounds[0]:.3f} to {bounds[1]:.3f} 1/nm" if bounds is not None else "n/a"
+                ranges.append(f"q{axis} range: {span}")
+        info = backend.beam_sampling_info(settings["voltage_kv"],
+            settings["sampling_angstrom"] if settings["method"] == "multislice" else None)
+        sampling = sections["Sampling and limits"] = []
+        if "grid" in details:
+            sampling.append(f"Propagation grid [Nx, Ny]: {details['grid']}")
+        fft_grid = details.get("fft_grid")
+        if fft_grid is None and settings.get("padding", "native") == "native":
+            fft_grid = details.get("grid")
+        if fft_grid is not None:
+            sampling.append(f"Final FFT: {fft_grid}")
+        if "kmax_inv_nm" in info:
+            sampling.extend([f"Kmax (antialias): {info['kmax_inv_nm']:.3f} 1/nm",
+                             f"Max alpha_square: {info['alpha_square_mrad']:.3f} mrad"])
+        beam = sections["Beam and exit waves"] = [f"Wavelength: {info['wavelength_angstrom']:.6f} Å"]
+        if "wave_bytes" in details:
+            beam.append(f"Estimated exit-wave storage: {details['wave_bytes']/1e6:.2f} MB")
+        if meta.get("exit_intensity"):
+            ratios = np.asarray(meta["exit_intensity"])
+            if settings.get("control") and i is None:
+                depths = (settings["series_start"], settings["series_stop"])
+                values = "; ".join(f"{r:.7g} at {t:g} nm" for r, t in zip(ratios.mean(axis=0), depths))
+                beam.append(f"Mean full exit / incident intensity (before observation): {values}")
+            else:
+                if settings.get("control"):
+                    fields = max(1, len(settings.get("apertures", [])))
+                    ratios = ratios[:, i // fields]
+                beam.append(f"Mean full exit / incident intensity (before observation): {np.mean(ratios):.7g}")
+                if len(ratios) > 1:
+                    beam.append(f"Range: {min(ratios):.7g} to {max(ratios):.7g}")
+        if meta.get("occupancy_summary"):
+            sections["Occupancy and configurations"] = [meta["occupancy_summary"]]
+        return sections
+
+    def show_result_summary(self, meta, arrays, i):
+        sections = {"Status": [self.result_message]}
+        sections.update(self.calculation_sections(meta, arrays, i))
+        self.frame_label.set_sections(sections)
+        self.result_summary.set_visibility(True)
+
     def render_result(self):
         if self.refreshing or self.updating_contrast:
             return
@@ -3214,6 +3501,7 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
             return
         meta, arrays = self.result
         i = self.frame
+        layers = backend.layer_labels(meta["spec"].get("stack"))
         detector = self.view_mode.value == "pixels" and f"pixels_{i}" in arrays
         self.blur.set_enabled(detector)
         self.blur_sigma.set_enabled(detector and self.blur.value)
@@ -3243,11 +3531,11 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
                           hovertemplate="qx: %{x:.5g} nm^-1<br>qy: %{y:.5g} nm^-1<br>" + intensity_label + ": %{customdata}<extra></extra>"))
             if self.labels.value:
                 label_divisor, label_units, _ = self.display_normalization()
-                pos, vals, labels = visible_reflections(arrays, i, self.central.value, detector=True, divisor=label_divisor)
+                pos, vals, labels = visible_reflections(arrays, i, self.central.value, detector=True, divisor=label_divisor, layers=layers)
                 fig.add_trace(index_label_trace(pos, vals, labels, "white", label_units,
                                                pixels=(qx, qy, raw, intensity_label), shadow=True))
         else:
-            pos, vals, labels = visible_reflections(arrays, i, self.central.value, divisor=divisor)
+            pos, vals, labels = visible_reflections(arrays, i, self.central.value, divisor=divisor, layers=layers)
             custom = [[label, format_intensity(v)] for label, v in zip(labels, vals)]
             if monochrome:
                 color, brightness, sizes = self.single_color_style(vals, divisor)
@@ -3270,32 +3558,9 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
         if self.pattern_dialog.value:
             self.update_expanded_pattern()
         self.render_histogram(raw, active_limits, intensity_label, detector)
-        frame = meta["frames"][i]
-        settings = meta["spec"]
-        frame_text = f"Frame {i+1}/{len(meta['frames'])} | thickness {frame['thickness_nm']:.6g} nm | rotation {frame['angle_deg']:.6g} deg"
-        if "area" in frame:
-            frame_text = frame["area"] + " | " + frame_text
-        if f"pixels_{i}" in arrays:
-            nx, ny = arrays[f"pixels_{i}"].shape
-            frame_text += (f" | detector image at {settings['max_angle_mrad']:g} mrad: {nx} x {ny} "
-                           f"({nx * ny:,} pixels total)")
-            for axis in ("x", "y"):
-                coordinates = arrays[f"q{axis}_{i}"]
-                step = f"{abs(float(coordinates[1] - coordinates[0])):.3f} 1/nm" if len(coordinates) > 1 else "n/a"
-                frame_text += f" | pixel size dK{axis}: {step}"
-            for axis in ("x", "y"):
-                bounds = detector_axis_range(arrays[f"q{axis}_{i}"])
-                span = f"{bounds[0]:.3f} to {bounds[1]:.3f} 1/nm" if bounds is not None else "n/a"
-                frame_text += f" | q{axis} range: {span}"
-        info = backend.beam_sampling_info(settings["voltage_kv"],
-            settings["sampling_angstrom"] if settings["method"] == "multislice" else None)
-        frame_text += f" | wavelength: {info['wavelength_angstrom']:.6f} Å"
-        if "kmax_inv_nm" in info:
-            frame_text += (f" | Kmax (antialias): {info['kmax_inv_nm']:.3f} 1/nm"
-                           f" | max alpha_square: {info['alpha_square_mrad']:.3f} mrad")
-        self.frame_label.set_text(frame_text)
+        self.show_result_summary(meta, arrays, i)
         order = np.argsort(arrays["intensities"][i])[::-1][:2000]
-        self.table.rows = [{"hkl": reflection_name(arrays, j) if "grain_ids" in arrays else " ".join(str(int(n)) for n in arrays["hkl"][j]),
+        self.table.rows = [{"hkl": reflection_name(arrays, j, layers) if "grain_ids" in arrays else " ".join(str(int(n)) for n in arrays["hkl"][j]),
                             "intensity": float(arrays["intensities"][i,j]),
                            "intensity_text": format_intensity(arrays["intensities"][i,j]),
                            **{k: float(f"{v:.6g}") for k, v in zip(("qx", "qy", "qz"), arrays["positions"][i,j])}} for j in order]
@@ -3318,19 +3583,27 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
             return
         meta, arrays = self.result
         rotation = meta["spec"]["experiment"] == "rotation"
-        areas = bool(meta["spec"].get("apertures"))
+        apertures = meta["spec"].get("apertures", [])
+        areas = bool(apertures) and not meta["spec"].get("control")
+        stride = len(apertures) if apertures and not areas else 1
+        layers = backend.layer_labels(meta["spec"].get("stack"))
         key = "angle_deg" if rotation else "thickness_nm"
         fig = self.empty_figure()
         selected_values = []
         for selected in (self.reflections.value or [])[:24]:
             j = int(selected)
-            values = arrays["intensities"][:,j]
-            selected_values.extend(values)
-            fig.add_trace(go.Scatter(x=[k+1 if areas else f[key] for k, f in enumerate(meta["frames"])], y=arrays["intensities"][:,j].tolist(),
-                                    customdata=[format_intensity(v) for v in values],
-                                    hovertemplate=("Area: %{x}" if areas else "Rotation: %{x:.3f} deg" if rotation else "Thickness: %{x:.3f} nm")
-                                        + "<br>I / incident beam: %{customdata}<extra>%{fullData.name}</extra>",
-                                    name=reflection_name(arrays, j), mode="lines+markers"))
+            for offset in range(stride):
+                values = arrays["intensities"][offset::stride, j]
+                frames = meta["frames"][offset::stride]
+                name = reflection_name(arrays, j, layers)
+                if stride > 1:
+                    name += f" / {frames[0]['area']}"
+                selected_values.extend(values)
+                fig.add_trace(go.Scatter(x=[k+1 if areas else f[key] for k, f in enumerate(frames)], y=values.tolist(),
+                                        customdata=[format_intensity(v) for v in values],
+                                        hovertemplate=("Area: %{x}" if areas else "Rotation: %{x:.3f} deg" if rotation else "Thickness: %{x:.3f} nm")
+                                            + "<br>I / incident beam: %{customdata}<extra>%{fullData.name}</extra>",
+                                        name=name, mode="lines+markers"))
         fig.update_layout(xaxis_title="Selected area" if areas else "Rotation (deg)" if rotation else "Thickness (nm)", yaxis_title="Intensity / incident beam")
         if selected_values:
             fig.update_yaxes(**intensity_ticks(min(selected_values), max(selected_values)))
@@ -3371,8 +3644,9 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
         self.potential.update_figure(self.plot_data(fig))
 
     @staticmethod
-    def safe_name(name):
-        return re.sub(r'[^\w.()-]+', '_', str(name)).strip('._')[:100] or "saed"
+    def safe_name(name, control=None):
+        base = re.sub(r'[^\w.()-]+', '_', str(name)).strip('._')[:100] or "saed"
+        return f"{base}_control_L{control['layer']}" if control else base
 
     async def deliver(self, data, filename):
         if self.simulator.direct_file_exports_enabled():
@@ -3387,13 +3661,15 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
         try:
             spec = self.spec()
             data = await asyncio.to_thread(backend.project_bytes, spec, self.result)
-            await self.deliver(data, self.safe_name(spec.source["name"]) + ".saed.zip")
+            await self.deliver(data, self.safe_name(spec.source["name"], spec.control) + ".saed.zip")
         except Exception as exc:
             ui.notify(str(exc), type="negative")
 
     def open_job_export(self):
-        self.job_export_name.set_value("_".join((self.values["source"].get("name", "saed"),
-                                                str(self.values["method"]), str(self.values["experiment"]))))
+        name = self.values["source"].get("name", "saed")
+        if self.values.get("control"):
+            name += f"_control_L{self.values['control']['layer']}"
+        self.job_export_name.set_value("_".join((name, str(self.values["method"]), str(self.values["experiment"]))))
         eligible = self.values["method"] == "multislice" and (self.values["thermal"] or any(
             abs(site.get("occupancy", 1.) - 1.) > 1e-6 for site in backend.preview_source(self.values).get("sites", [])))
         self.job_master.set_enabled(eligible)
@@ -3604,7 +3880,7 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
             if not self.result:
                 raise ValueError("Run a calculation before exporting numerical results.")
             meta, arrays = self.result
-            spec = backend.SimulationSpec.from_dict(meta["spec"])
+            spec = backend.project_settings(meta["spec"])
             if kind == "csv":
                 data, suffix = await asyncio.to_thread(backend.reflection_csv, meta, arrays), ".csv"
             elif kind == "npz":
@@ -3661,6 +3937,7 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
         FigureCanvasAgg(fig)
         ax = fig.add_subplot()
         hide_labels = self.export_hide_labels.value
+        layers = backend.layer_labels(meta["spec"].get("stack"))
         i = self.frame if frame is None else frame
         monochrome = self.view_mode.value == "monochrome"
         detector = self.view_mode.value == "pixels" and f"pixels_{i}" in arrays
@@ -3684,10 +3961,10 @@ CrysDiS uses abTEM for dynamical electron-diffraction simulations. We acknowledg
                     cmap=cmap, shading="nearest", vmin=lower, vmax=upper)
             if self.labels.value and not hide_labels:
                 label_divisor, _, _ = self.display_normalization(frame=i)
-                pos, vals, labels = visible_reflections(arrays, i, self.central.value, detector=True, divisor=label_divisor)
+                pos, vals, labels = visible_reflections(arrays, i, self.central.value, detector=True, divisor=label_divisor, layers=layers)
                 index_args = (ax, pos, vals, labels, "white", True)
         else:
-            pos, vals, labels = visible_reflections(arrays, i, self.central.value, divisor=divisor)
+            pos, vals, labels = visible_reflections(arrays, i, self.central.value, divisor=divisor, layers=layers)
             if monochrome:
                 from matplotlib.colors import to_rgb
                 color, brightness, sizes = self.single_color_style(vals, divisor, frame=i)

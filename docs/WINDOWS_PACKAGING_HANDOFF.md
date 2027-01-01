@@ -580,7 +580,7 @@ Keep the current desktop/hosted branching intact: packaged execution is detected
 
 ## Original-Laptop Version Reference
 
-These versions were read from the original working `crysdis` environment on 2026-11-29; its latest completed package build was 2026-11-19. They are a pre-abTEM comparison baseline, not a complete dependency lock, a latest-version list, or a configuration proven on the recipient's computer. Follow the current project requirements, including abTEM 1.0.11. The native-startup safeguards still require Windows testing even with these historical dependency versions.
+These versions were read from the original working `crysdis` environment on 2026-11-29; its latest completed package build was 2026-11-19. They are a pre-abTEM comparison baseline, not a complete dependency lock, a latest-version list, or a configuration proven on the recipient's computer. Follow the current project requirements, including abTEM 1.1.0. The native-startup safeguards still require Windows testing even with these historical dependency versions.
 
 | Component | Version |
 | --- | --- |

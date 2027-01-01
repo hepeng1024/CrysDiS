@@ -38,6 +38,8 @@ CHECKPOINT_VERSION = 1
 def ensemble_key(spec):
     """Resource choices and assignment do not change the exported experiment."""
     values = asdict(spec)
+    if spec.control is None:
+        values.pop("control")
     if not spec.extended:  # Preserve the identity of pre-stack checkpoint ensembles.
         for key in ("stack", "apertures", "padding", "wave_storage"):
             values.pop(key)
@@ -47,8 +49,7 @@ def ensemble_key(spec):
 
 
 def checkpoint_versions():
-    from importlib.metadata import version
-    return {name: version(name) for name in ("abtem", "ase", "numpy", "scipy")}
+    return backend.scientific_versions()
 
 
 def checkpoint_record(spec):
@@ -108,6 +109,8 @@ def load_checkpoint(path):
             if file_digest(folder / name) != checksums.get(name):
                 raise ValueError(f"Checkpoint checksum mismatch ({name}): {path}")
         meta = json.loads((folder / "result.json").read_text(encoding="utf-8"))
+        if "grid_mode" not in meta["spec"]:
+            raise ValueError("Legacy checkpoint: merge or resume with its original CrysDiS runner and environment.")
         spec = backend.SimulationSpec.from_dict(meta["spec"])
         info = json.loads(archive.read("experiment.json"))
         if (info.get("format") != backend.PROJECT_FORMAT or info.get("version") != 1
@@ -220,7 +223,7 @@ def merge_checkpoints(paths, *, require_complete=True, report=lambda *args: None
     for detail in details:
         detail["configurations"] = len(ids)
         if detail.get("wave_bytes"):
-            detail["wave_bytes"] = int(math.prod(detail["grid"])) * len(ids) * (
+            detail["wave_bytes"] = int(math.prod(detail["grid"])) * len(ids) * (2 if base_spec.control else 1) * (
                 8 if base_spec.precision == "float32" or base_spec.wave_storage == "complex64" else 16)
     meta["occupancy_summary"] = (f"Master seed {base_spec.seed}: averaged raw intensities from {len(ids)} of "
         f"{base_spec.configurations} independent thermal/chemical configurations per orientation.")
@@ -246,8 +249,9 @@ def calculate_configurations(spec, runtime, directory, resume, report):
                     or meta.get("checkpoint_versions") != checkpoint_versions()):
                 raise ValueError(f"Incompatible checkpoint: {path}. Use a new output folder or matching software.")
             if spec.wave_storage != "off":
-                from CrysDiS_observation import load_wave
-                load_wave(directory / f"config_{index+1:04d}.saed-wave.zip", meta["waves"][0], meta["preflight"]["grid"])
+                from CrysDiS_observation import load_wave, wave_shape
+                load_wave(directory / f"config_{index+1:04d}.saed-wave.zip", meta["waves"][0],
+                          wave_shape(spec, meta["preflight"]["grid"]))
             del meta, arrays
             report(f"Configuration {index + 1}/{spec.configurations}: checkpoint verified; skipped", ordinal / len(ids))
         else:
@@ -395,6 +399,8 @@ def load_job(path):
         info = json.loads(archive.read(entry))
     if info.get("format") != backend.PROJECT_FORMAT or info.get("version") != 1:
         raise ValueError("Unsupported SAED project.")
+    if "grid_mode" not in info["spec"]:
+        raise ValueError("Legacy project: use the original runner or open in CrysDiS and re-export the job.")
     spec = backend.SimulationSpec.from_dict(info["spec"])
     return spec.source.get("name", path.stem), spec
 
@@ -411,7 +417,9 @@ def job_key(name, spec, policy):
     # Frozen modules live inside the executable, not at their reported .py path.
     implementation = sys.executable if getattr(sys, "frozen", False) else backend.__file__
     payload = dict(name=name, spec=asdict(spec), resources=policy,
-                   backend_sha256=file_digest(implementation))
+                   versions=checkpoint_versions(), backend_sha256=file_digest(implementation))
+    if not getattr(sys, "frozen", False):
+        payload["numerics"] = file_digest(backend.numerics.__file__)
     if spec.extended and not getattr(sys, "frozen", False):
         import CrysDiS_stack
         import CrysDiS_observation

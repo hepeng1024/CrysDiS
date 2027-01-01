@@ -49,7 +49,7 @@ python -m pip install -e ".[package]"
 python -m pip check
 ```
 
-abTEM 1.0.11, ASE, Dask and threadpoolctl are standard runtime requirements. abTEM's
+abTEM 1.1.0, ASE, Dask and threadpoolctl are standard runtime requirements. abTEM's
 dependencies include Numba/llvmlite, pyFFTW, Zarr and the other scientific helpers;
 pip installs them transitively. PyInstaller and pywebview are provided by the
 `package` extra, not the server/runtime requirements file.

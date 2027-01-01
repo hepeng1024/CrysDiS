@@ -1,4 +1,4 @@
-"""Single-pattern exit-plane observation and optional per-configuration archives."""
+"""Exit-plane observation and optional per-configuration archives."""
 from dataclasses import asdict, replace
 from pathlib import Path
 import hashlib
@@ -16,8 +16,9 @@ import CrysDiS_abtem_backend as b
 def validate_settings(spec):
     if spec.padding not in ("native", "square", "target") or spec.wave_storage not in ("off", "native", "complex64"):
         raise ValueError("Invalid padding or exit-wave precision.")
-    if not isinstance(spec.apertures, list) or len(spec.apertures) > b.MAX_FRAMES:
-        raise ValueError(f"Expected up to {b.MAX_FRAMES} selected areas.")
+    limit = b.MAX_FRAMES // (2 if spec.control else 1)
+    if not isinstance(spec.apertures, list) or len(spec.apertures) > limit:
+        raise ValueError(f"Expected up to {limit} selected areas.")
     if spec.padding != "native" and not spec.apertures:
         raise ValueError("Zero-padding requires a selected area. Padding the full periodic wave would introduce edge fringes.")
     for area in spec.apertures:
@@ -42,7 +43,7 @@ def preflight(spec, details, resources):
     if not np.all(np.isfinite(extent)) or min(extent) <= 0 or min(n) <= 0 or max(n) > spec.max_grid_points:
         raise ValueError(f"Propagation grid {n.tolist()} is outside the FFT edge limit ({spec.max_grid_points}).")
     spacing = extent / n
-    beam = b.beam_sampling_info(spec.voltage_kv, spec.sampling_angstrom)
+    beam = b.beam_sampling_info(spec.voltage_kv, max(spacing))
     if spec.max_angle_mrad > beam["alpha_square_mrad"]:
         raise ValueError(f"Detector exceeds alias-free square limit {beam['alpha_square_mrad']:.4g} mrad.")
     m = n.copy()
@@ -64,12 +65,15 @@ def preflight(spec, details, resources):
             raise ValueError(f"Aperture {a['name']} must fit the specimen and span at least one real-space pixel.")
         margins.append(margin.tolist())
     working = b.multislice_memory_bytes(spec, n, detector, resources)[0]
-    output = int(detector.prod()) * 8 * max(1, len(spec.apertures))
+    exits = 2 if spec.control else 1
+    output = int(detector.prod()) * 8 * max(1, len(spec.apertures)) * exits
     estimate = working + 3 * output + 64 * int(m.prod())
+    if spec.control:
+        estimate += 32 * int(n.prod())  # Both complex exit planes can be resident together.
     if estimate > resources.memory_bytes:
         raise ValueError(f"Propagation, observation FFT and result buffers require about {estimate/1024**2:.0f} MiB. "
                          "Reduce workers, padding, repeats or aperture count.")
-    wave_bytes = int(n.prod()) * (8 if spec.precision == "float32" or spec.wave_storage == "complex64" else 16)
+    wave_bytes = exits * int(n.prod()) * (8 if spec.precision == "float32" or spec.wave_storage == "complex64" else 16)
     details.update(detector_grid_estimate=detector.tolist(), fft_grid=m.tolist(), dq_inv_nm=(10/final_extent).tolist(),
                    aperture_margins_nm=margins, working_memory_estimate_mb=round(estimate / 1024**2, 1),
                    wave_bytes=wave_bytes * details["configurations"] if spec.wave_storage != "off" else 0)
@@ -98,19 +102,26 @@ def diffraction(psi, weights, grid, detector):
     return np.abs(transformed[np.ix_(ix, iy)])**2 / (psi.size * math.prod(grid))
 
 
+def wave_shape(spec, grid):
+    return (2, *grid) if spec.control else tuple(grid)
+
+
 def observe(spec, details, psi, accum, count):
-    if tuple(details["grid"]) != psi.shape or not np.isfinite(psi).all():
+    if wave_shape(spec, details["grid"]) != psi.shape or not np.isfinite(psi).all():
         raise ValueError("Unexpected exit-wave shape or nonfinite amplitude.")
     extent = np.diag(details["slab_cell_nm"])[:2]
-    for index, area in enumerate(spec.apertures or [None]):
-        weights = mask(area, psi.shape, extent) if area else None
+    areas = spec.apertures or [None]
+    planes = psi if spec.control else [psi]
+    for index, area in enumerate(areas):
+        weights = mask(area, details["grid"], extent) if area else None
         if area and not weights.any():
             raise ValueError("Selected area contains no real-space samples.")
-        values = diffraction(psi, weights, details["fft_grid"], details["detector_grid_estimate"])
-        key = f"pixels_{index}"
-        if key not in accum:
-            accum[key] = np.zeros(values.shape, float)
-        accum[key] += values / count
+        for j, plane in enumerate(planes):
+            values = diffraction(plane, weights, details["fft_grid"], details["detector_grid_estimate"])
+            key = f"pixels_{j*len(areas)+index}"
+            if key not in accum:
+                accum[key] = np.zeros(values.shape, float)
+            accum[key] += values / count
 
 
 def index_patterns(spec, meta, arrays):
@@ -119,12 +130,15 @@ def index_patterns(spec, meta, arrays):
     details = meta["preflight"]
     dq = np.asarray(details["dq_inv_nm"])
     meta["frames"] = []
-    for i, a in enumerate(spec.apertures or [None]):
+    depths = ([t/10 for t in details["numerics"]["depths"]] if spec.control
+              else [details["slab_cell_nm"][2][2]])
+    for depth in depths:
+        for a in spec.apertures or [None]:
+            meta["frames"].append(dict(thickness_nm=depth, angle_deg=0., area=a["name"] if a else "Full field"))
+    for i in range(len(meta["frames"])):
         pixels = arrays[f"pixels_{i}"]
         for key, k, step in zip(("qx", "qy"), pixels.shape, dq):
             arrays[f"{key}_{i}"] = np.arange(-(k//2), k//2+1) * step
-        meta["frames"].append(dict(thickness_nm=spec.thickness_nm, angle_deg=0.,
-                                   area=a["name"] if a else "Full field"))
     indices, intensities, positions, owners = [], [], [], []
     for j, cell in enumerate(details["references"]):
         values = []
@@ -138,7 +152,7 @@ def index_patterns(spec, meta, arrays):
             if j:
                 keep = keep[np.any(result.miller_indices[keep] != 0, axis=1)]
             if len(indices) + len(keep) > 100000:
-                raise ValueError("More than 100000 indexed reflections. Reduce detector angle or number of grains.")
+                raise ValueError("More than 100000 indexed reflections. Reduce detector angle or number of independent layers.")
             values.append(result.array.reshape(-1)[keep])
         indices.extend(result.miller_indices[keep])
         owners.extend([j] * len(keep))
@@ -149,12 +163,18 @@ def index_patterns(spec, meta, arrays):
     if spec.stack:
         arrays["grain_ids"] = np.asarray(owners, int)
     if meta.get("specimen_geometries"):
-        meta["specimen_frames"] = [dict(geometry=0, thickness_nm=spec.thickness_nm, angle_deg=0., result_frame=i)
-                                   for i in range(len(meta["frames"]))]
+        meta["specimen_frames"] = [dict(geometry=0, thickness_nm=f["thickness_nm"], angle_deg=0., result_frame=i)
+                                   for i, f in enumerate(meta["frames"])]
 
 
 def signature(spec, details):
     data = asdict(spec)
+    if spec.control is None:
+        data.pop("control")  # Preserve existing single-plane wave identities.
+    if "numerics" not in details:
+        # Pre-1.1 wave archives were signed before these controls existed.
+        for key in ("grid_mode", "slice_mode", "propagator", "bloch_equation", "numerical_plan"):
+            data.pop(key)
     for key in ("configuration_indices", "workers", "memory_mb", "apertures", "padding", "max_angle_mrad",
                 "detector_grid_target", "wave_storage", "max_grid_points"):
         data.pop(key)
@@ -207,7 +227,7 @@ def reprocess(result, paths, apertures, padding, angle, target, memory_mb, grid_
     """Observe the same configurations again without invoking the propagator."""
     import copy
     meta = copy.deepcopy(result[0])
-    original = b.SimulationSpec.from_dict(meta["spec"])
+    original = b.project_settings(meta["spec"])
     spec = replace(original, apertures=apertures, padding=padding, max_angle_mrad=angle,
                    detector_grid_target=target, memory_mb=memory_mb, max_grid_points=grid_limit)
     spec.validate()
@@ -222,7 +242,7 @@ def reprocess(result, paths, apertures, padding, angle, target, memory_mb, grid_
         filename = f"config_{info['index']+1:04d}.saed-wave.zip"
         if info["experiment"] != expected or filename not in paths:
             raise ValueError(f"Missing or incompatible exit wave: {filename}")
-        wave = load_wave(paths[filename], info, details["grid"])
+        wave = load_wave(paths[filename], info, wave_shape(spec, details["grid"]))
         observe(spec, details, wave, arrays, len(waves))
         del wave
     meta["spec"] = asdict(spec)

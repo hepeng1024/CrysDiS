@@ -48,7 +48,7 @@ def check_bundle(executable: Path) -> None:
                     detail = trace.read_text() if trace.exists() else result.stdout + result.stderr
                     raise RuntimeError(f"Frozen {method}/{parametrization} failed: {status}\n{detail}")
                 metadata = json.loads((folder / "result.json").read_text())
-                assert metadata["versions"]["abtem"] == "1.0.11", metadata["versions"]
+                assert metadata["versions"]["abtem"] == "1.1.0", metadata["versions"]
                 assert metadata["versions"]["ase"] and metadata["versions"]["numpy"]
                 with np.load(folder / "arrays.npz", allow_pickle=False) as arrays:
                     intensity = arrays["intensities"]

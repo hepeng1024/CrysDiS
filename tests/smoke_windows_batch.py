@@ -29,7 +29,7 @@ def read_result(path, method):
     spec, result = backend.read_project(path.read_bytes())
     assert result is not None and spec.method == method, path
     meta, arrays = result
-    assert meta["versions"]["abtem"] == "1.0.11"
+    assert meta["versions"]["abtem"] == "1.1.0"
     intensities = arrays["intensities"]
     assert intensities.size > 1 and np.isfinite(intensities).all() and intensities.max() > 0
     return meta, arrays
