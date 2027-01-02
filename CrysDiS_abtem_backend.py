@@ -1009,7 +1009,9 @@ def _simulate(spec, report, prepare_only, resources=None, *, compact_preview=Fal
                 wave = abtem.PlaneWave(energy=spec.voltage_kv * 1000)
                 if spec.experiment == "precession":
                     wave.tilt = (spec.precession_mrad * np.cos(np.deg2rad(angle)), spec.precession_mrad * np.sin(np.deg2rad(angle)))
-                exit_wave = wave.multislice(potential, algorithm=algorithm)
+                # abTEM 1.1 defaults to building the entire potential on CPU.
+                # Stream slices so the workspace stays independent of slab depth.
+                exit_wave = wave.multislice(potential, algorithm=algorithm, potential_chunk_size=1)
                 if spec.experiment == "single" or spec.control:
                     exit_wave = exit_wave.compute()
                     psi = exit_wave.array.reshape(observation.wave_shape(spec, details["grid"]))
